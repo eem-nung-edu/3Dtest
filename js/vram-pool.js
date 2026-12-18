@@ -1,14 +1,17 @@
 /**
  * NovaBench 3D — Async Time-Sliced GPU VRAM Pool Baker
  *
+ * Pools are R8 (1 byte/texel = same bytes per texel as BC7/BC5/BC4 game textures, so texture
+ * bandwidth per sample is game-like, not 4x higher as with RGBA8).
+ *
  * Key engineering invariants verified against Three.js r186:
- * 1. Uses WebGLArrayRenderTarget(2048, 2048, 16) with depthBuffer: false, stencilBuffer: false.
+ * 1. Uses WebGLArrayRenderTarget(2048, 2048, POOL_LAYERS) with depthBuffer: false, stencilBuffer: false.
  * 2. Prevents O(N^2) mipmap regeneration bug in three.module.js (`updateRenderTargetMipmap`):
- *    - Allocates with `generateMipmaps: false` while baking layers 0..14.
- *    - Flips `generateMipmaps = true` ONLY on final layer 15, lets `setRenderTarget(null)`
- *      generate the full array mipmap chain ONCE, then sets `generateMipmaps = false` forever.
- * 3. Time-slices baking (4 layers per rAF + gl.flush) to avoid Windows 2s TDR driver resets.
- * 4. High-entropy PCG3D per-pixel procedural PBR textures defeat NVIDIA Ampere DCC compression.
+ *    - Allocates with `generateMipmaps: false` while baking layers 0..N-2.
+ *    - Flips `generateMipmaps = true` ONLY for the final layer, so render() generates the full
+ *      array mipmap chain ONCE, then sets `generateMipmaps = false` forever.
+ * 3. Time-slices baking (BAKE_LAYERS_PER_FRAME layers per rAF + gl.flush) far below the 2 s TDR.
+ * 4. High-entropy per-pixel hash defeats render-target colour compression (DCC).
  */
 
 import * as THREE from 'three';
@@ -23,16 +26,18 @@ import { FULLSCREEN_VERT, BAKER_FRAG } from './shaders.js';
 export class VramPoolManager {
   constructor(renderer) {
     this.renderer = renderer;
-    this.pools = []; // Array of THREE.WebGLArrayRenderTarget
+    this.pools = []; // Array of THREE.WebGLArrayRenderTarget (R8)
     this.maxAnisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
     this.aborted = false;
+    this.generation = 0; // bumped on every create/dispose so bindings can detect stale textures
 
     // Lightweight reusable offscreen bake scene
     this.bakeScene = new THREE.Scene();
     this.bakeCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.bakeUniforms = {
       uSeed: { value: 1.0 },
-      uStyle: { value: 0.0 }
+      uStyle: { value: 0.0 },
+      uTexSize: { value: POOL_TEX_SIZE }
     };
     this.bakeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -86,10 +91,10 @@ export class VramPoolManager {
         };
       }
 
-      // Create WebGLArrayRenderTarget with LinearMipmapLinearFilter set upfront,
-      // but generateMipmaps=false during layers 0..14 to avoid O(N^2) rebuilds!
+      // LinearMipmapLinearFilter set upfront, but generateMipmaps=false until the last layer
+      // (avoids regenerating the whole array mip chain after every layer).
       const rt = new THREE.WebGLArrayRenderTarget(POOL_TEX_SIZE, POOL_TEX_SIZE, POOL_LAYERS, {
-        format: THREE.RGBAFormat,
+        format: THREE.RedFormat,
         type: THREE.UnsignedByteType,
         minFilter: THREE.LinearMipmapLinearFilter,
         magFilter: THREE.LinearFilter,
@@ -102,6 +107,7 @@ export class VramPoolManager {
       });
 
       this.pools.push(rt);
+      this.generation++;
 
       for (let layer = 0; layer < POOL_LAYERS; layer++) {
         if (this.aborted || gl.isContextLost()) {
@@ -116,11 +122,9 @@ export class VramPoolManager {
         this.bakeUniforms.uSeed.value = poolIdx * 31.7 + layer * 3.13 + 1.0;
         this.bakeUniforms.uStyle.value = (poolIdx + layer) % 4;
 
-        // CRITICAL r186 INVARIANT: Three.js calls updateRenderTargetMipmap() at the END
-        // of renderer.render(), NOT in setRenderTarget(null)!
-        // Flip generateMipmaps=true BEFORE render() on layer 15 so gl.generateMipmap
-        // executes EXACTLY ONCE for the whole 16-layer array (completing all 12 mip levels
-        // and allocating full 341.33 MB VRAM), then lock it off permanently.
+        // r186: updateRenderTargetMipmap() runs at the END of renderer.render().
+        // Flip generateMipmaps=true BEFORE render() of the last layer so gl.generateMipmap
+        // executes EXACTLY ONCE for the whole array (all 12 mip levels), then lock it off.
         if (isLastLayer) {
           rt.texture.generateMipmaps = true;
         }
@@ -135,7 +139,7 @@ export class VramPoolManager {
 
         bakedLayers++;
 
-        // Yield every BAKE_LAYERS_PER_FRAME layers to keep GPU command queues < 100ms
+        // Yield every BAKE_LAYERS_PER_FRAME layers to keep GPU command queues short
         if (bakedLayers % BAKE_LAYERS_PER_FRAME === 0 || isLastLayer) {
           this.renderer.setRenderTarget(null);
           gl.flush();
@@ -168,12 +172,13 @@ export class VramPoolManager {
   }
 
   /**
-   * Releases pools above `keepCount` (used when stepping down from Phase 3 -> Phase 4).
+   * Releases pools above `keepCount` (used when stepping down to the repeat phase).
    */
   trimTo(keepCount) {
     while (this.pools.length > keepCount) {
       const rt = this.pools.pop();
       rt.dispose();
+      this.generation++;
     }
   }
 
@@ -187,6 +192,7 @@ export class VramPoolManager {
       rt.dispose();
     }
     this.pools.length = 0;
+    this.generation++;
   }
 
   destroy() {

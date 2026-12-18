@@ -24,7 +24,7 @@
       <header class="card-header">
         <div>
           <h1>NovaBench 3D</h1>
-          <p class="subtitle">Реальний 1080p AAA-бенчмарк GPU &amp; VRAM Spillover (Three.js r186 · WebGL2)</p>
+          <p class="subtitle">Ігровий 1080p-бенчмарк GPU та відеопам'яті за ~3 хв (Three.js r186 · WebGL2 · v2)</p>
         </div>
         <button id="btn-fullscreen" class="btn btn-ghost" type="button" title="Повноекранний режим (F11)">
           На весь екран (F11)
@@ -95,6 +95,12 @@
               <option value="extreme">Extreme AAA 1080p (для RTX 3060 / 4060+ або якщо 60 FPS)</option>
             </select>
           </label>
+          <label class="field">
+            <span>
+              <input id="input-cpu-load" type="checkbox" checked />
+              Імітувати ігрове навантаження CPU (4 потоки ~70%) — як у грі, CPU і GPU ділять ватти й охолодження
+            </span>
+          </label>
         </div>
 
         <fieldset class="mode-fieldset">
@@ -102,25 +108,28 @@
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="full" checked />
             <span>
-              <strong>Повний (~4:00)</strong>
-              <small>Усі 5 фаз: 1.5 → 4.5 ГБ + Thermal + 6.8 ГБ стрес</small>
+              <strong>Повний (~3:20)</strong>
+              <small>2.2 → 3.2 ГБ + гра 5 ГБ + гра 6.5 ГБ + повтор (стабільність)</small>
             </span>
           </label>
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="express" />
             <span>
-              <strong>Швидкий (~2:10)</strong>
-              <small>Усі VRAM-сходинки (1.5 → 6.8 ГБ) при браку часу</small>
+              <strong>Швидкий (~2:00)</strong>
+              <small>2.2 → 3.2 ГБ + гра 5 ГБ + повтор (без 6.5 ГБ)</small>
             </span>
           </label>
         </fieldset>
       </div>
 
       <div class="checklist-note">
-        <strong>Чистота експерименту на Новій Пошті (прибираємо сторонні чинники):</strong>
-        1) рідний БЖ у розетку + режим <em>Performance / Найкраща продуктивність</em>;
-        2) <strong>вікно Інкогніто (1 вкладка)</strong>, закрийте Discord / Steam / GeForce Overlay;
-        3) перевірте в <em>Диспетчері завдань → Пам'ять</em> кількість планок RAM (<strong>1 чи 2 канали</strong> — сильно впливає на своп!), а на вкладці <em>GPU</em> під час Фаз 4–5 дивіться на <em>Спільну пам'ять (Shared)</em>.
+        <strong>Однакові умови на обох ноутбуках (інакше порівняння нечесне):</strong>
+        1) рідний блок живлення в розетку; у фірмовій утиліті (Vantage / Armoury Crate / NitroSense / MSI Center) — режим <em>Performance</em>; у nvidia-smi <code>power.limit</code> має відповідати заявленим ватам;
+        2) однаковий порядок: спершу FurMark/OCCT (~1–2 хв, прогрів і артефакти), одразу потім цей тест — так обидві карти міряються гарячими, як у грі;
+        3) якщо в BIOS/утиліті є MUX (<em>dGPU only / Ultimate</em>) — однакове положення на обох;
+        4) Chrome або Edge однієї версії, <strong>вікно Інкогніто (1 вкладка)</strong>, закриті Discord / Steam / оверлеї; однаковий режим і профіль тесту;
+        5) <em>Диспетчер завдань → Продуктивність → Пам'ять</em>: кількість слотів (1 чи 2 канали — сильно впливає на гру 5 ГБ); на вкладці GPU під час фаз 3–4 дивіться <em>Спільна пам'ять GPU</em>;
+        6) різниця менше 5% = нічия; якщо є час — повторіть швидкий режим.
       </div>
 
       <div class="smi-helper">
@@ -184,7 +193,7 @@
           <strong id="hud-gpu-load" class="mono">—</strong>
         </div>
         <div class="metric-pill">
-          <span>1% Low (live)</span>
+          <span>Мін. FPS (live)</span>
           <strong id="hud-low1" class="mono">—</strong>
         </div>
         <div class="metric-pill">
@@ -230,24 +239,24 @@
 
       <div class="kpi-grid">
         <div class="kpi-card kpi-highlight">
-          <span class="kpi-label">Сучасні AAA-ігри (Index)</span>
+          <span class="kpi-label">Сучасна гра ~5 ГБ (оцінка)</span>
           <strong id="rep-aaa" class="kpi-value mono">—</strong>
-          <small>Головний показник (враховує 4.5 ГБ VRAM та 1% Low)</small>
+          <small>FPS-еквівалент: ½ Avg + ½ 1% Low, мінус штраф за фризи (фаза 3)</small>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Кіберспорт / Легкі ігри</span>
+          <span class="kpi-label">Ігри, що влазять у 4 ГБ (оцінка)</span>
           <strong id="rep-esports" class="kpi-value mono">—</strong>
-          <small>Чиста потужність частот (75W) та шини (128-bit)</small>
+          <small>Чиста швидкість GPU, шини та ліміту потужності (фази 1–2)</small>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">VRAM Spillover Penalty</span>
+          <span class="kpi-label">Падіння 1% Low у грі 5 ГБ</span>
           <strong id="rep-spillover" class="kpi-value mono">—</strong>
-          <small>Втрата 1% Low при 4.5 ГБ vs 1.5 ГБ (менше = краще)</small>
+          <small>Фаза 3 проти фази 1 (менше = краще; велике = бракує VRAM)</small>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Thermal Stability (Фаза 3)</span>
+          <span class="kpi-label">Стабільність (кінець / початок)</span>
           <strong id="rep-thermal" class="kpi-value mono">—</strong>
-          <small>Чистий прогрів 2.9 ГБ без свопу (норма &gt; 92%)</small>
+          <small>Фаза 5 проти фази 1, та сама сцена (норма ≥ 93%)</small>
         </div>
       </div>
 
@@ -255,7 +264,7 @@
 
       <div class="chart-section">
         <div class="section-head">
-          <h3>Графік часу кадру (Frame Time ms) — рівна лінія = плавність, червоні піки = фрізи PCIe</h3>
+          <h3>Графік часу кадру (wall-clock, ms) — рівна лінія = плавність, червоні піки = фризи</h3>
         </div>
         <canvas id="rep-timeline-canvas" width="960" height="190"></canvas>
       </div>
@@ -266,13 +275,13 @@
             <tr>
               <th>Фаза</th>
               <th>VRAM тесту</th>
-              <th>Avg FPS</th>
+              <th>FPS</th>
               <th>1% Low</th>
-              <th>0.1% Low</th>
-              <th>P99 ms</th>
+              <th>Фризів/хв</th>
               <th>GPU ms</th>
-              <th>GPU Avg / 1%</th>
-              <th>Stutter %</th>
+              <th>Wall FPS</th>
+              <th>Wall 1% Low</th>
+              <th>Джерело</th>
             </tr>
           </thead>
           <tbody id="rep-table-body"></tbody>
@@ -296,9 +305,9 @@
       <h3>Порівняння двох ноутбуків (Side-by-Side)</h3>
       <button id="btn-close-compare" class="btn btn-ghost" type="button">Закрити</button>
     </div>
-    <p class="subtitle">Вставте код <code>NB1:...</code>, скопійований після прогону на першому ноутбуці:</p>
+    <p class="subtitle">Вставте код <code>NB2:...</code>, скопійований після прогону на першому ноутбуці:</p>
     <div class="compare-input-row">
-      <input id="compare-code-input" type="text" class="mono" placeholder="NB1:eyJsIjoiUlRYIDMwNTAg..." />
+      <input id="compare-code-input" type="text" class="mono" placeholder="NB2:eyJ2IjoiMi4wLjAiLCJsIjoi..." />
       <button id="btn-run-compare" class="btn btn-primary" type="button">Порівняти</button>
     </div>
     <p id="compare-error" class="text-danger" hidden></p>

@@ -2,16 +2,14 @@
  * NovaBench 3D — Deterministic Interleaved Procedural Scene Builder
  *
  * Key architectural guarantees:
- * 1. Spatial Interleaving across all 13 sectors:
- *    Every sector has instances distributed evenly across foreground, midground,
- *    and background of the amphitheater courtyard, guaranteeing that 100% of active
- *    VRAM pools and all 16 layers inside each pool are visible and sampled at
- *    Mip 0–1 on every single frame (defeating Frustum Culling & L2 Cache shortcuts).
- * 2. Scientific invariance across phases:
- *    Total triangle count (~1.9M tris), draw calls, lighting, and shader math
- *    remain IDENTICAL across Phases 1–4. Only the number of unique bound VRAM
- *    pools changes (4 -> 9 -> 13 -> 11), isolating VRAM & PCIe spillover cleanly.
- * 3. Deterministic PRNG (Mulberry32) + fixed CatmullRomCurve3 camera spline.
+ * 1. Spatial interleaving across all MAX_POOLS (40) sectors: every sector has instances in
+ *    the foreground, midground and background, so every bound pool is referenced by every
+ *    frame (WDDM must keep the whole allocation resident) and all layers are used.
+ * 2. Invariance across phases: triangle count (~2.8M + foliage), draw calls, lighting and
+ *    shader math are IDENTICAL in all phases. Only which pools are bound changes
+ *    (total pools / hot pools / rotation), isolating VRAM & PCIe effects.
+ * 3. Depth pre-pass mirror scene (each visible pixel shaded once, as in real engines).
+ * 4. Deterministic PRNG (Mulberry32) + fixed CatmullRomCurve3 camera spline.
  */
 
 import * as THREE from 'three';
@@ -23,9 +21,29 @@ import {
   FOLIAGE_FRAG,
   CSM_DEPTH_VERT,
   CSM_DEPTH_FRAG,
+  PREPASS_VERT,
   SKY_VERT,
   SKY_FRAG
 } from './shaders.js';
+
+// Architecture instances (index ranges below are tuned for exactly this count)
+const TOTAL_INSTANCES = 2400;
+if (TOTAL_INSTANCES % MAX_POOLS !== 0) {
+  throw new Error('TOTAL_INSTANCES must be divisible by MAX_POOLS');
+}
+
+// Deterministic per-pool albedo tint (pools hold only height/detail in R8)
+function poolTint(poolIdx, out) {
+  const h = (poolIdx * 0.61803398875) % 1;
+  const warm = [0.62, 0.52, 0.42];
+  const cool = [0.38, 0.44, 0.50];
+  const k = 0.5 + 0.5 * Math.sin(h * Math.PI * 2);
+  return out.set(
+    warm[0] * k + cool[0] * (1 - k),
+    warm[1] * k + cool[1] * (1 - k),
+    warm[2] * k + cool[2] * (1 - k)
+  );
+}
 
 // Deterministic PRNG (Mulberry32) so both laptops build the exact same world
 function createRng(seed) {
@@ -40,8 +58,7 @@ function createRng(seed) {
 
 /**
  * Builds a single high-detail architectural block geometry (fluted beveled monolith)
- * ~1,152 triangles per instance -> 1,560 instances ≈ 1.80M triangles per frame
- * (realistic modern AAA 1080p vertex + raster load).
+ * ~1,152 triangles per instance -> 2,400 instances ≈ 2.76M triangles per pass.
  */
 function createDetailedPillarGeometry() {
   // Cylinder with 24 radial segments & 16 height segments + chamfered capital/base profile
@@ -75,7 +92,7 @@ function createDetailedPillarGeometry() {
  * Builds a crossed double-card foliage tuft geometry for heavy alpha-cutout overdraw
  */
 function createFoliageTuftGeometry() {
-  // 3 intersecting planes at 60-degree angles = 12 triangles per tuft, heavy overdraw
+  // 3 intersecting 2x2-segment planes at 60 degrees = 24 triangles per tuft
   const planes = [];
   for (let k = 0; k < 3; k++) {
     const p = new THREE.PlaneGeometry(2.4, 2.4, 2, 2);
@@ -137,6 +154,7 @@ export class BenchmarkScene {
   constructor() {
     this.scene = new THREE.Scene();
     this.shadowScene = new THREE.Scene(); // Mirrors geometry with lightweight depth material
+    this.prepassScene = new THREE.Scene(); // Camera depth pre-pass mirror (shares buffers)
     this.camera = new THREE.PerspectiveCamera(56, 1920 / 1080, 0.4, 260);
 
     // Sun & dynamic point lights
@@ -173,8 +191,7 @@ export class BenchmarkScene {
       uSunColor: { value: this.sunColor },
       uPointPos: { value: this.pointPositions },
       uPointColor: { value: this.pointColors },
-      uLodBias: { value: -1.0 },
-      uLayerShift: { value: 0.0 },
+      uLodBias: { value: 0.0 },
       uPoolLayers: { value: POOL_LAYERS },
       uTime: { value: 0.0 },
       uPomSteps: { value: LOAD_PRESETS.ultra.pomSteps }
@@ -189,6 +206,8 @@ export class BenchmarkScene {
     this.sectorMeshes = [];
     this.sectorMaterials = [];
     this.shadowMeshes = [];
+    this.prepassMeshes = [];
+    this._boundTotal = -1;
     this.foliageMesh = null;
     this.foliageMaterial = null;
     this.foliageShadowMesh = null;
@@ -203,7 +222,26 @@ export class BenchmarkScene {
     this._buildAmphitheater();
     this._buildFoliage();
     this._buildCameraSpline();
-    this.update(0, 0, false);
+    this.update(0, 0);
+  }
+
+  _makePrepassMaterial(isFoliage) {
+    return new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: PREPASS_VERT,
+      fragmentShader: CSM_DEPTH_FRAG,
+      uniforms: {
+        uTime: this.sharedUniforms.uTime,
+        uIsFoliage: { value: isFoliage ? 1.0 : 0.0 }
+      },
+      side: isFoliage ? THREE.DoubleSide : THREE.FrontSide,
+      colorWrite: false,
+      // Pre-pass depth sits slightly behind the main pass -> main pass passes LessEqual
+      // even with different float rounding, occluded surfaces are still rejected.
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1
+    });
   }
 
   _buildSky() {
@@ -234,10 +272,9 @@ export class BenchmarkScene {
       ? baseGeo.index.count / 3
       : baseGeo.attributes.position.count / 3;
 
-    // Generate 2,400 architectural transforms evenly across 20 interleaved sectors (120 per sector)
-    // Arranged in concentric amphitheater tiers + paved courtyard tiles + overhead lintels (~2.76M tris)
-    const perSector = 120;
-    const totalInstances = MAX_POOLS * perSector;
+    // 2,400 architectural transforms evenly across MAX_POOLS interleaved sectors (60 per sector)
+    // Concentric amphitheater tiers + paved courtyard tiles + overhead lintels (~2.76M tris)
+    const totalInstances = TOTAL_INSTANCES;
 
     const matricesBySector = Array.from({ length: MAX_POOLS }, () => []);
     const layersBySector = Array.from({ length: MAX_POOLS }, () => []);
@@ -246,7 +283,7 @@ export class BenchmarkScene {
     const dummy = new THREE.Object3D();
 
     for (let idx = 0; idx < totalInstances; idx++) {
-      // Interleave spatially so EVERY ring & sector contains ALL 13 VRAM pools!
+      // Interleave spatially so EVERY ring contains instances of ALL sectors
       const sector = idx % MAX_POOLS;
       const localSlot = Math.floor(idx / MAX_POOLS);
       const layerIdx = localSlot % POOL_LAYERS;
@@ -318,8 +355,10 @@ export class BenchmarkScene {
         uLightSpaceMatrix: this.csmUniforms.uLightSpaceMatrix,
         uTime: this.csmUniforms.uTime,
         uIsFoliage: { value: 0.0 }
-      }
+      },
+      colorWrite: false // shadow maps are depth-only in games; skip 3x 2048² RGBA8 writes
     });
+    this.prepassArchMaterial = this._makePrepassMaterial(false);
 
     for (let s = 0; s < MAX_POOLS; s++) {
       const geo = baseGeo.clone();
@@ -341,7 +380,8 @@ export class BenchmarkScene {
         uniforms: {
           ...this.sharedUniforms,
           uTexArray: { value: null },
-          uUvScale: { value: 3.4 }
+          uUvScale: { value: 3.4 },
+          uPoolTint: { value: new THREE.Vector3(0.5, 0.5, 0.5) }
         }
       });
 
@@ -362,6 +402,12 @@ export class BenchmarkScene {
       smesh.frustumCulled = false;
       this.shadowScene.add(smesh);
       this.shadowMeshes.push(smesh);
+
+      const pmesh = new THREE.InstancedMesh(geo, this.prepassArchMaterial, count);
+      pmesh.instanceMatrix = mesh.instanceMatrix;
+      pmesh.frustumCulled = false;
+      this.prepassScene.add(pmesh);
+      this.prepassMeshes.push(pmesh);
 
       this.totalTriangles += Math.round(trisPerInstance * count);
     }
@@ -384,8 +430,6 @@ export class BenchmarkScene {
       uniforms: {
         uTexArray: { value: null },
         uTime: this.sharedUniforms.uTime,
-        uLayerShift: this.sharedUniforms.uLayerShift,
-        uPoolLayers: this.sharedUniforms.uPoolLayers,
         uSunDir: this.sharedUniforms.uSunDir,
         uSunColor: this.sharedUniforms.uSunColor
       },
@@ -401,8 +445,10 @@ export class BenchmarkScene {
         uTime: this.csmUniforms.uTime,
         uIsFoliage: { value: 1.0 }
       },
-      side: THREE.DoubleSide
+      side: THREE.DoubleSide,
+      colorWrite: false
     });
+    this.prepassFoliageMaterial = this._makePrepassMaterial(true);
 
     const mesh = new THREE.InstancedMesh(geo, this.foliageMaterial, count);
     mesh.frustumCulled = false;
@@ -431,6 +477,12 @@ export class BenchmarkScene {
     this.shadowScene.add(smesh);
     this.foliageShadowMesh = smesh;
 
+    const pmesh = new THREE.InstancedMesh(geo, this.prepassFoliageMaterial, count);
+    pmesh.instanceMatrix = mesh.instanceMatrix;
+    pmesh.frustumCulled = false;
+    this.prepassScene.add(pmesh);
+    this.foliagePrepassMesh = pmesh;
+
     const tris = geo.index ? geo.index.count / 3 : geo.attributes.position.count / 3;
     this.totalTriangles += Math.round(tris * count);
   }
@@ -458,19 +510,38 @@ export class BenchmarkScene {
   }
 
   /**
-   * Binds `activePoolCount` unique VRAM pools across all 13 sectors.
-   * When activePoolCount < 13 (e.g. 4 in Phase 1), sectors wrap modulo activePoolCount
-   * so scene geometry and shading stay 100% identical while VRAM footprint scales cleanly.
+   * Binds the hot working set: `hotPools` consecutive pools (mod `totalPools`) starting at
+   * `rotation`. Sectors wrap modulo hotPools, so geometry/shading stay identical while the
+   * per-frame VRAM working set and the cold (not referenced) remainder change.
+   * Returns true when the binding actually changed. No allocations if unchanged.
    */
-  bindVramPools(poolManager, activePoolCount) {
-    const count = Math.max(1, Math.min(activePoolCount, poolManager.allocatedCount));
+  bindVramPools(poolManager, totalPools, hotPools, rotation = 0) {
+    const total = Math.max(1, Math.min(totalPools, poolManager.allocatedCount));
+    const hot = Math.max(1, Math.min(hotPools, total));
+    const start = ((rotation % total) + total) % total;
+    if (this._boundTotal === total && this._boundHot === hot && this._boundStart === start &&
+        this._boundGen === poolManager.generation) {
+      return false;
+    }
+    this._boundTotal = total;
+    this._boundHot = hot;
+    this._boundStart = start;
+    this._boundGen = poolManager.generation;
     for (let s = 0; s < this.sectorMaterials.length; s++) {
-      const poolIdx = s % count;
-      this.sectorMaterials[s].uniforms.uTexArray.value = poolManager.getTexture(poolIdx);
+      const poolIdx = (start + (s % hot)) % total;
+      const u = this.sectorMaterials[s].uniforms;
+      u.uTexArray.value = poolManager.getTexture(poolIdx);
+      poolTint(poolIdx, u.uPoolTint.value);
     }
     if (this.foliageMaterial) {
-      this.foliageMaterial.uniforms.uTexArray.value = poolManager.getTexture(count - 1);
+      this.foliageMaterial.uniforms.uTexArray.value = poolManager.getTexture((start + hot - 1) % total);
     }
+    return true;
+  }
+
+  /** Forget the cached binding (pools were re-created / disposed). */
+  invalidateBinding() {
+    this._boundTotal = -1;
   }
 
   setLoadPreset(preset) {
@@ -479,9 +550,11 @@ export class BenchmarkScene {
 
   /**
    * Deterministic per-frame scene update (zero heap allocations).
+   * `animTimeSec` is derived from the camera path position, so the same path position
+   * renders the same frame (lights, foliage sway) in every phase and on every laptop.
    */
-  update(phaseProgress, globalTimeSec, streamingEnabled) {
-    const u = ((phaseProgress % 1) + 1) % 1;
+  update(pathProgress, animTimeSec) {
+    const u = ((pathProgress % 1) + 1) % 1;
     this.camCurve.getPointAt(u, this._camPos);
     this.lookCurve.getPointAt(u, this._camLook);
 
@@ -489,12 +562,9 @@ export class BenchmarkScene {
     this.camera.lookAt(this._camLook);
     this.camera.updateMatrixWorld();
 
-    // Update time & streaming layer rotation (shifts every 2.0s in Phase 3/4)
+    const globalTimeSec = animTimeSec;
     this.sharedUniforms.uTime.value = globalTimeSec;
     this.csmUniforms.uTime.value = globalTimeSec;
-    this.sharedUniforms.uLayerShift.value = streamingEnabled
-      ? Math.floor(globalTimeSec * 0.5) % POOL_LAYERS
-      : 0.0;
 
     // Deterministic orbiting dynamic point lights
     for (let i = 0; i < 8; i++) {
@@ -512,6 +582,8 @@ export class BenchmarkScene {
     if (this.foliageMaterial) this.foliageMaterial.dispose();
     if (this.csmArchMaterial) this.csmArchMaterial.dispose();
     if (this.csmFoliageMaterial) this.csmFoliageMaterial.dispose();
+    if (this.prepassArchMaterial) this.prepassArchMaterial.dispose();
+    if (this.prepassFoliageMaterial) this.prepassFoliageMaterial.dispose();
     if (this.skyMesh) {
       this.skyMesh.geometry.dispose();
       this.skyMesh.material.dispose();

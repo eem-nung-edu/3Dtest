@@ -1,19 +1,20 @@
 /**
- * NovaBench 3D — Core Configuration & Phase Budgets
- * Designed for objective GPU comparison (RTX 3050 4GB 75W vs RTX 3050 6GB 50W)
- * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size)
+ * NovaBench 3D — Core Configuration & Phase Budgets (v2)
+ * Goal: honest ~3-minute comparison of real gaming performance of two laptops
+ * (RTX 3050 4GB 128-bit 75W vs RTX 3050 6GB 96-bit 50W). Thermal / artifact checks
+ * are done separately (FurMark / OCCT), so no long thermal phase here.
+ * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size).
  */
 
-export const BENCH_VERSION = '1.2.2';
+export const BENCH_VERSION = '2.0.0';
+export const COMPARE_PREFIX = 'NB2:';
 
 export const RENDER_WIDTH = 1920;
 export const RENDER_HEIGHT = 1080;
 export const HALF_WIDTH = 960;
 export const HALF_HEIGHT = 540;
 
-// Shading / geometry workload presets calibrated against real GTX 1060 6GB @ 60W:
-// - 'ultra' (default): ~26-34 ms (29-38 FPS) on GTX 1060 60W -> ~35-50 FPS on RTX 3050 50W/75W (zero 60Hz VSync cap!)
-// - 'extreme': heavier POM/SSR/Volumetric for faster GPUs (RTX 3060/4060+)
+// Shading workload presets. Both laptops MUST use the same preset (compare warns otherwise).
 export const LOAD_PRESETS = {
   ultra: {
     id: 'ultra',
@@ -21,8 +22,7 @@ export const LOAD_PRESETS = {
     pomSteps: 8,
     volSteps: 24,
     ssaoSamples: 16,
-    ssrSteps: 16,
-    pcfTaps: 16
+    ssrSteps: 16
   },
   extreme: {
     id: 'extreme',
@@ -30,182 +30,198 @@ export const LOAD_PRESETS = {
     pomSteps: 16,
     volSteps: 36,
     ssaoSamples: 24,
-    ssrSteps: 28,
-    pcfTaps: 16
+    ssrSteps: 28
   }
 };
 
-// Texture array pool parameters:
-// 2048 x 2048 x RGBA8 (4 bytes) x 16 layers = 256 MB base
-// With full mipmap chain (x 4/3) = 341.33 MB VRAM per pool
+// Texture pools: 2048 x 2048 x R8 (1 byte/texel — the same bytes per texel as BC7/BC5/BC4
+// textures in real games) x 32 layers, full mip chain (x 4/3) = 170.67 MiB per pool.
+// Baked on the GPU (no multi-GB CPU upload / RAM staging copies).
 export const POOL_TEX_SIZE = 2048;
-export const POOL_LAYERS = 16;
-export const MAX_POOLS = 20; // 20 * 341.33 MB = 6827 MB (~6.67 GiB) textures + ~158 MB RT/geom ≈ 6.82 GiB (~7.0 GB) bench VRAM
-export const BYTES_PER_POOL = Math.round(POOL_TEX_SIZE * POOL_TEX_SIZE * 4 * POOL_LAYERS * (4 / 3));
-export const MB_PER_POOL = BYTES_PER_POOL / (1024 * 1024); // ~341.33 MiB
-export const BASE_RT_MB = 158; // HDR RGBA16F + Depth + 3x 2048 CSM Depth + Half-Res SSAO/Vol/SSR + Bloom Pyramid + Geometry
+export const POOL_LAYERS = 32;
+export const POOL_BYTES_PER_TEXEL = 1;
+export const MAX_POOLS = 40; // = number of scene sectors (one draw per sector per pass)
+export const BYTES_PER_POOL = Math.round(POOL_TEX_SIZE * POOL_TEX_SIZE * POOL_BYTES_PER_TEXEL * POOL_LAYERS * (4 / 3));
+export const MB_PER_POOL = BYTES_PER_POOL / (1024 * 1024); // ~170.67 MiB
+// HDR RGBA16F + depth, 3x 2048 CSM (depth + unused RGBA8 colour), half-res SSAO/Vol/SSR,
+// bloom pyramid, LDR tonemap target, canvas back buffers, geometry
+export const BASE_RT_MB = 176;
 
-// Time-sliced GPU baking to prevent Windows 2-second TDR driver resets
-export const BAKE_LAYERS_PER_FRAME = 4;
-
-// Frames discarded at the start of every phase so allocation / transitions never pollute 0.1% Low
-export const SETTLE_FRAMES = 10;
+// Time-sliced GPU baking (keeps every rAF slice far below the Windows 2 s TDR limit)
+export const BAKE_LAYERS_PER_FRAME = 16;
 
 // Shadow Cascade Map configuration (3 cascades x 2048x2048 DepthTexture)
 export const CSM_SIZE = 2048;
-export const CSM_SPLITS = [16, 52, 165]; // Far planes in world meters for cascades 0, 1, 2
+export const CSM_SPLITS = [16, 52, 165];
 
-// Max recorded frames pre-allocated in Float32Array (zero GC during benchmark)
-export const MAX_PHASE_FRAMES = 12000;
+// Max recorded frames per phase (pre-allocated Float32Array, zero GC during the run)
+export const MAX_PHASE_FRAMES = 20000;
 
-// Two timing profiles for Nova Poshta (strictly within 10-minute total inspection budget)
-// Phase order is strictly engineered:
-//   P1 (1.5 GB) -> P2 (3.2 GB) -> P3 Thermal/TGP (2.9 GB, zero spillover so 75W & 50W pull 100% power!)
-//   -> P4 AAA High (4.5 GB, 4GB spills / 6GB fits) -> P5 Next-Gen 7GB (6.8 GB, both spill; LAST in case of OOM!)
+// Hitch ("фриз") = wall frame longer than max(HITCH_MIN_MS, HITCH_MEDIAN_MULT x median GPU frame).
+// 60 ms > 3 VSync intervals even at 60 Hz, so VSync quantization alone never counts as a hitch.
+export const HITCH_MIN_MS = 60;
+export const HITCH_MEDIAN_MULT = 3;
+
+// Differences below this are reported as a tie (run-to-run noise of laptops is ~2-4%)
+export const TIE_THRESHOLD_PCT = 5;
+
+// Hot/cold working set: in "game" phases only `hotPools` pools are referenced per frame;
+// every POOL_ROTATE_SEC one pool leaves the hot set and a cold one enters (camera turns /
+// new area) — exactly the moment when a card without enough VRAM pages over PCIe.
+export const POOL_ROTATE_SEC = 1.5;
+
+// Game-like CPU load (laptops share power/cooling between CPU and GPU — Dynamic Boost)
+export const CPU_LOAD_WORKERS = 4;
+export const CPU_LOAD_BUSY_MS = 10;
+
+// Phase plans. `pools` = total allocated pools, `hotPools` = pools referenced per frame.
+// Sizes (bench only; Chrome itself adds ~0.2-0.4 GB on the dGPU):
+//   12 pools = 2.17 GB, 18 = 3.17 GB, 28 = 4.84 GB (hot 22 = 3.84 GB),
+//   38 = 6.50 GB (hot 30 = 5.17 GB)
 export const RUN_MODES = {
   full: {
     id: 'full',
-    label: 'Повний тест (~4:00)',
-    description: 'Усі 5 фаз: 1.5 → 3.2 ГБ + чистий Thermal 2.9 ГБ + 4.5 ГБ + екстремальний 6.8 ГБ (~7.8 ГБ із ОС).',
+    label: 'Повний тест (~3:20)',
+    description: 'Прогрів + 2.2 ГБ + 3.2 ГБ + гра ~5 ГБ + гра ~6.5 ГБ + повтор 2.2 ГБ (стабільність).',
     phases: [
       {
         id: 'warmup',
         index: 0,
-        name: 'Phase 0: Прогрів GPU & Шейдерів',
-        shortName: 'Warmup',
-        durationSec: 10,
-        targetPools: 4,
-        streaming: false,
+        name: 'Фаза 0: Прогрів GPU та шейдерів',
+        shortName: 'Прогрів',
+        durationSec: 12,
+        settleSec: 0,
+        pools: 12,
+        hotPools: 12,
         scored: false,
-        desc: 'Вихід GPU у P0 Boost, компіляція GLSL3 програм, базове запікання 1.5 ГБ VRAM.'
+        desc: 'Вихід GPU на робочі частоти, компіляція шейдерів, запікання 2.2 ГБ текстур.'
       },
       {
-        id: 'p1_core',
+        id: 'p1_base',
         index: 1,
-        name: 'Phase 1: Core & Bus (1.5 ГБ)',
-        shortName: 'P1 Core/Bus',
-        durationSec: 35,
-        targetPools: 4,
-        streaming: false,
+        name: 'Фаза 1: Базова продуктивність (2.2 ГБ)',
+        shortName: 'P1 База 2.2 ГБ',
+        durationSec: 40,
+        settleSec: 2,
+        pools: 12,
+        hotPools: 12,
         scored: true,
-        desc: 'Зона чистої потужності 75W та 128-bit шини (кіберспорт / легкі ігри).'
+        desc: 'Гра, що вільно влазить у 4 ГБ: чиста швидкість GPU, шини та ліміту потужності.'
       },
       {
-        id: 'p2_medium',
+        id: 'p2_edge',
         index: 2,
-        name: 'Phase 2: AAA Medium Edge (3.2 ГБ)',
-        shortName: 'P2 AAA Med',
-        durationSec: 35,
-        targetPools: 9,
-        streaming: false,
+        name: 'Фаза 2: Межа 4 ГБ (3.2 ГБ)',
+        shortName: 'P2 Межа 3.2 ГБ',
+        durationSec: 30,
+        settleSec: 2,
+        pools: 18,
+        hotPools: 18,
         scored: true,
-        desc: 'Робочий набір на межі 4 ГБ (із Windows + браузером ≈ 4.1–4.2 ГБ).'
+        desc: 'Робочий набір впритул до 4 ГБ разом із браузером.'
       },
       {
-        id: 'p4_thermal',
+        id: 'p3_game5',
         index: 3,
-        name: 'Phase 3: Thermal & TGP Stress (2.9 ГБ)',
-        shortName: 'P3 Thermal',
-        durationSec: 55,
-        targetPools: 8,
-        streaming: false,
+        name: 'Фаза 3: Гра ~5 ГБ (кадр ~3.8 ГБ)',
+        shortName: 'P3 Гра 5 ГБ',
+        durationSec: 45,
+        settleSec: 3,
+        pools: 28,
+        hotPools: 22,
         scored: true,
-        desc: 'Чистий прогрів 75W/50W БЕЗ свопу VRAM — чесна перевірка охолодження та тротлінгу.'
+        desc: 'Сучасна гра середніх налаштувань: 4.8 ГБ текстур, у кадрі ~3.8 ГБ, кожні 1.5 с підвантаження нової зони.'
       },
       {
-        id: 'p3_high',
+        id: 'p4_game7',
         index: 4,
-        name: 'Phase 4: AAA High + Stream (4.5 ГБ)',
-        shortName: 'P4 AAA High',
-        durationSec: 45,
-        targetPools: 13,
-        streaming: true,
+        name: 'Фаза 4: Гра ~6.5 ГБ (кадр ~5.2 ГБ)',
+        shortName: 'P4 Гра 6.5 ГБ',
+        durationSec: 30,
+        settleSec: 3,
+        pools: 38,
+        hotPools: 30,
         scored: true,
-        desc: '4GB переповнюється (~5.5 ГБ із ОС), 6GB ще повністю поміщається у GDDR6!'
+        desc: 'Важка гра 2024+ (клас 8 ГБ): переповнює обидві карти, показує глибину деградації.'
       },
       {
-        id: 'p5_ultra7g',
+        id: 'p5_repeat',
         index: 5,
-        name: 'Phase 5: Next-Gen 7GB Overbudget (6.8 ГБ)',
-        shortName: 'P5 Ultra 7GB',
-        durationSec: 45,
-        targetPools: 20,
-        streaming: true,
+        name: 'Фаза 5: Повтор бази (стабільність)',
+        shortName: 'P5 Повтор 2.2 ГБ',
+        durationSec: 25,
+        settleSec: 3,
+        pools: 12,
+        hotPools: 12,
         scored: true,
-        desc: 'Ігри класу 8 ГБ (~7.8 ГБ із ОС): перевантажує ОБИДВІ карти — порівнює глибину деградації 4GB vs 6GB!'
+        desc: 'Та сама сцена, що у Фазі 1: чи не просіла швидкість від нагріву / ліміту потужності.'
       }
     ]
   },
   express: {
     id: 'express',
-    label: 'Швидкий тест (~2:10)',
-    description: 'Прискорені фази зі збереженням чистого Thermal та всіх VRAM-сходинок до 6.8 ГБ.',
+    label: 'Швидкий тест (~2:00)',
+    description: 'Прогрів + 2.2 ГБ + 3.2 ГБ + гра ~5 ГБ + повтор (без фази 6.5 ГБ).',
     phases: [
       {
         id: 'warmup',
         index: 0,
-        name: 'Phase 0: Прогрів GPU & Шейдерів',
-        shortName: 'Warmup',
-        durationSec: 6,
-        targetPools: 4,
-        streaming: false,
+        name: 'Фаза 0: Прогрів GPU та шейдерів',
+        shortName: 'Прогрів',
+        durationSec: 8,
+        settleSec: 0,
+        pools: 12,
+        hotPools: 12,
         scored: false,
-        desc: 'Швидкий вихід GPU у P0 Boost та компіляція шейдерів.'
+        desc: 'Вихід GPU на робочі частоти та компіляція шейдерів.'
       },
       {
-        id: 'p1_core',
+        id: 'p1_base',
         index: 1,
-        name: 'Phase 1: Core & Bus (1.5 ГБ)',
-        shortName: 'P1 Core/Bus',
-        durationSec: 20,
-        targetPools: 4,
-        streaming: false,
+        name: 'Фаза 1: Базова продуктивність (2.2 ГБ)',
+        shortName: 'P1 База 2.2 ГБ',
+        durationSec: 25,
+        settleSec: 2,
+        pools: 12,
+        hotPools: 12,
         scored: true,
-        desc: 'Зона чистої потужності 75W та 128-bit шини.'
+        desc: 'Гра, що вільно влазить у 4 ГБ.'
       },
       {
-        id: 'p2_medium',
+        id: 'p2_edge',
         index: 2,
-        name: 'Phase 2: AAA Medium Edge (3.2 ГБ)',
-        shortName: 'P2 AAA Med',
+        name: 'Фаза 2: Межа 4 ГБ (3.2 ГБ)',
+        shortName: 'P2 Межа 3.2 ГБ',
         durationSec: 20,
-        targetPools: 9,
-        streaming: false,
+        settleSec: 2,
+        pools: 18,
+        hotPools: 18,
         scored: true,
-        desc: 'На межі буфера 4 ГБ.'
+        desc: 'Робочий набір впритул до 4 ГБ.'
       },
       {
-        id: 'p4_thermal',
+        id: 'p3_game5',
         index: 3,
-        name: 'Phase 3: Thermal Stress (2.9 ГБ)',
-        shortName: 'P3 Thermal',
-        durationSec: 25,
-        targetPools: 8,
-        streaming: false,
+        name: 'Фаза 3: Гра ~5 ГБ (кадр ~3.8 ГБ)',
+        shortName: 'P3 Гра 5 ГБ',
+        durationSec: 30,
+        settleSec: 3,
+        pools: 28,
+        hotPools: 22,
         scored: true,
-        desc: 'Чистий прогрів 75W/50W без переповнення пам\'яті.'
+        desc: '4.8 ГБ текстур, у кадрі ~3.8 ГБ, підвантаження нової зони кожні 1.5 с.'
       },
       {
-        id: 'p3_high',
-        index: 4,
-        name: 'Phase 4: AAA High + Stream (4.5 ГБ)',
-        shortName: 'P4 AAA High',
-        durationSec: 25,
-        targetPools: 13,
-        streaming: true,
-        scored: true,
-        desc: '4GB свопить через PCIe, 6GB тримає у GDDR6.'
-      },
-      {
-        id: 'p5_ultra7g',
+        id: 'p5_repeat',
         index: 5,
-        name: 'Phase 5: Next-Gen 7GB Overbudget (6.8 ГБ)',
-        shortName: 'P5 Ultra 7GB',
-        durationSec: 25,
-        targetPools: 20,
-        streaming: true,
+        name: 'Фаза 5: Повтор бази (стабільність)',
+        shortName: 'P5 Повтор 2.2 ГБ',
+        durationSec: 15,
+        settleSec: 2.5,
+        pools: 12,
+        hotPools: 12,
         scored: true,
-        desc: 'Екстремальний 7GB-тест (~7.8 ГБ із ОС) для обох карт.'
+        desc: 'Та сама сцена, що у Фазі 1, наприкінці тесту.'
       }
     ]
   }

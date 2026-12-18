@@ -5,6 +5,7 @@
  */
 
 import { decodeCompareCode } from './metrics.js';
+import { TIE_THRESHOLD_PCT, BENCH_VERSION } from './config.js';
 
 export class BenchUI {
   constructor() {
@@ -27,6 +28,7 @@ export class BenchUI {
       pfScreen: document.getElementById('pf-screen'),
       inputLabel: document.getElementById('input-laptop-label'),
       selectPreset: document.getElementById('select-load-preset'),
+      inputCpuLoad: document.getElementById('input-cpu-load'),
       modeRadios: document.querySelectorAll('input[name="run-mode"]'),
       btnStart: document.getElementById('btn-start'),
       btnFullscreen: document.getElementById('btn-fullscreen'),
@@ -101,6 +103,10 @@ export class BenchUI {
     return this.el.inputLabel.value.trim();
   }
 
+  getCpuLoadEnabled() {
+    return this.el.inputCpuLoad ? this.el.inputCpuLoad.checked : true;
+  }
+
   renderPreflight(pf) {
     this.el.pfGpuName.textContent = pf.rendererStr;
 
@@ -133,16 +139,16 @@ export class BenchUI {
     }
 
     this.el.pfRefresh.textContent = `${pf.refreshHz} Гц (рендер зафіксовано 1920×1080)`;
-    this.el.pfApi.textContent = `WebGL2 · Units: ${pf.maxTexUnits} · Layers: ${pf.maxArrayLayers} · AF: ${pf.maxAniso}×`;
+    this.el.pfApi.textContent = `WebGL2 · Units: ${pf.maxTexUnits} · Layers: ${pf.maxArrayLayers} · AF: ${pf.maxAniso}× · CPU потоків: ${pf.cpuThreads || '?'}`;
     this.el.pfTimer.textContent = pf.hasTimerQuery
       ? 'EXT_disjoint_timer_query_webgl2 (активний)'
-      : 'Недоступний (замір по Wall FrameTime < 60 FPS)';
+      : 'Недоступний — цифри залежатимуть від частоти екрана';
     this.el.pfWebgpu.textContent = pf.webgpuStatus;
     this.el.pfScreen.textContent = pf.screenCss;
 
     this.el.btnStart.disabled = !pf.capabilitiesOk;
     if (!pf.capabilitiesOk) {
-      this.el.btnStart.textContent = 'WebGL2 не підтримує HalfFloat / 2K текстури';
+      this.el.btnStart.textContent = 'WebGL2 не підтримує HalfFloat-цілі / масиви текстур 2K';
     }
   }
 
@@ -154,7 +160,7 @@ export class BenchUI {
     }
   }
 
-  updateHud({ phase, elapsedPhaseSec, totalRemainingSec, liveSnap, gpuMs, vramMB }) {
+  updateHud({ phase, elapsedPhaseSec, totalRemainingSec, liveSnap, gpuMs, vramMB, hotVramMB }) {
     this.el.hudPhaseName.textContent = phase.name;
     this.el.hudPhaseDesc.textContent = phase.desc;
     const pct = Math.min(100, Math.max(0, (elapsedPhaseSec / phase.durationSec) * 100));
@@ -177,8 +183,10 @@ export class BenchUI {
       this.el.hudGpuLoad.className = 'mono';
     }
 
-    this.el.hudLow1.textContent = liveSnap.low1Fps > 0 ? liveSnap.low1Fps.toFixed(1) : '—';
-    this.el.hudVram.textContent = `${(vramMB / 1024).toFixed(2)} ГБ`;
+    this.el.hudLow1.textContent = liveSnap.minFps > 0 ? liveSnap.minFps.toFixed(1) : '—';
+    this.el.hudVram.textContent = hotVramMB && hotVramMB < vramMB
+      ? `${(vramMB / 1024).toFixed(2)} ГБ (кадр ${(hotVramMB / 1024).toFixed(2)})`
+      : `${(vramMB / 1024).toFixed(2)} ГБ`;
   }
 
   drawSparkline(metrics) {
@@ -210,22 +218,24 @@ export class BenchUI {
     const n = metrics.sparkCount;
     if (n < 2) return;
 
+    // 3 batched paths (one per colour) instead of one stroke per segment: ~80x fewer
+    // canvas calls on the main thread during the measurement.
     ctx.lineWidth = 1.6;
     const stepX = w / (metrics.sparkSize - 1);
-    const startIdx = (metrics.sparkHead - n + metrics.sparkSize) % metrics.sparkSize;
-
-    for (let i = 1; i < n; i++) {
-      const prev = metrics.sparkBuf[(startIdx + i - 1) % metrics.sparkSize];
-      const curr = metrics.sparkBuf[(startIdx + i) % metrics.sparkSize];
-      const x0 = (i - 1) * stepX;
-      const x1 = i * stepX;
-      const y0 = h - Math.min(1, prev / maxMs) * h;
-      const y1 = h - Math.min(1, curr / maxMs) * h;
-
-      ctx.strokeStyle = curr > 45 ? '#ef4444' : (curr > 33.33 ? '#f59e0b' : '#38bdf8');
+    const size = metrics.sparkSize;
+    const startIdx = (metrics.sparkHead - n + size) % size;
+    const colours = ['#38bdf8', '#f59e0b', '#ef4444'];
+    for (let c = 0; c < 3; c++) {
+      ctx.strokeStyle = colours[c];
       ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
+      for (let i = 1; i < n; i++) {
+        const curr = metrics.sparkBuf[(startIdx + i) % size];
+        const cls = curr > 45 ? 2 : (curr > 33.33 ? 1 : 0);
+        if (cls !== c) continue;
+        const prev = metrics.sparkBuf[(startIdx + i - 1) % size];
+        ctx.moveTo((i - 1) * stepX, h - Math.min(1, prev / maxMs) * h);
+        ctx.lineTo(i * stepX, h - Math.min(1, curr / maxMs) * h);
+      }
       ctx.stroke();
     }
   }
@@ -236,23 +246,29 @@ export class BenchUI {
 
     this.el.repTitle.textContent = `Звіт NovaBench 3D — ${report.label}`;
     const presetName = report.preset === 'extreme' ? 'Extreme AAA' : 'Ultra AAA';
-    this.el.repSubtitle.textContent = `${report.gpu} · 1920×1080 ${presetName} · ${report.mode === 'express' ? 'Швидкий' : 'Повний'} режим · ${report.refreshHz} Гц`;
+    this.el.repSubtitle.textContent = `${report.gpu} · ${report.backend} · 1920×1080 ${presetName} · ` +
+      `${report.mode === 'express' ? 'Швидкий' : 'Повний'} режим · ${report.refreshHz} Гц · ` +
+      `CPU-навантаження: ${report.cpuWorkers ? `${report.cpuWorkers} потоки` : 'вимк.'} · v${report.v}`;
 
-    this.el.repEsports.textContent = String(report.esportsIndex);
-    this.el.repAaa.textContent = String(report.aaaIndex);
-    this.el.repSpillover.textContent = `-${report.spilloverPenaltyPct.toFixed(1)}%`;
-    this.el.repSpillover.className = `kpi-value ${
-      report.spilloverPenaltyPct >= 35 ? 'text-danger' : report.spilloverPenaltyPct >= 18 ? 'text-warn' : 'text-ok'
-    }`;
-
-    if (report.thermalStabilityPct != null) {
-      this.el.repThermal.textContent = `${report.thermalStabilityPct.toFixed(1)}%`;
-      this.el.repThermal.className = `kpi-value ${
-        report.thermalStabilityPct < 88 ? 'text-warn' : 'text-ok'
+    // Scores are FPS-equivalents: (0.5 x Avg + 0.5 x 1% Low) x hitch penalty
+    this.el.repAaa.textContent = report.heavyScore.toFixed(1);
+    this.el.repEsports.textContent = report.fitScore.toFixed(1);
+    if (report.spillPct != null) {
+      this.el.repSpillover.textContent = `-${report.spillPct.toFixed(1)}%`;
+      this.el.repSpillover.className = `kpi-value mono ${
+        report.spillPct >= 35 ? 'text-danger' : report.spillPct >= 15 ? 'text-warn' : 'text-ok'
       }`;
     } else {
+      this.el.repSpillover.textContent = 'n/a';
+      this.el.repSpillover.className = 'kpi-value mono';
+    }
+
+    if (report.stabilityPct != null) {
+      this.el.repThermal.textContent = `${report.stabilityPct.toFixed(1)}%`;
+      this.el.repThermal.className = `kpi-value mono ${report.stabilityPct < 93 ? 'text-warn' : 'text-ok'}`;
+    } else {
       this.el.repThermal.textContent = 'n/a';
-      this.el.repThermal.className = 'kpi-value';
+      this.el.repThermal.className = 'kpi-value mono';
     }
 
     // Diagnosis banners
@@ -266,35 +282,31 @@ export class BenchUI {
 
     // Per-phase telemetry table
     this.el.repTableBody.innerHTML = '';
+    const timingLabel = { gpu: 'GPU-таймер', wall: 'Wall', 'wall+gpu': 'Wall (не GPU)' };
+    const fmt = (v) => (Number.isFinite(v) ? v.toFixed(1) : 'n/a');
     for (const p of report.phases) {
       const tr = document.createElement('tr');
-      const gpuFpsStr = Number.isNaN(p.avgGpuFps)
-        ? 'n/a'
-        : (!Number.isNaN(p.gpu1LowFps) ? `${p.avgGpuFps.toFixed(1)} / ${p.gpu1LowFps.toFixed(1)}` : p.avgGpuFps.toFixed(1));
-      const fpsLabel = p.vsyncCapped
-        ? `${p.avgFps.toFixed(1)} (VSync)`
-        : (p.vsyncQuantized ? `${p.avgFps.toFixed(1)} (½VSync)` : p.avgFps.toFixed(1));
+      const vram = p.hotVramMB && p.hotVramMB < p.vramMB
+        ? `${(p.vramMB / 1024).toFixed(2)} (кадр ${(p.hotVramMB / 1024).toFixed(2)}) ГБ`
+        : `${(p.vramMB / 1024).toFixed(2)} ГБ`;
       const cells = [
-        p.name,
-        `${(p.vramMB / 1024).toFixed(2)} ГБ`,
-        fpsLabel,
-        p.low1Fps.toFixed(1),
-        p.low01Fps.toFixed(1),
-        `${p.p99Ms.toFixed(1)} ms`,
-        Number.isNaN(p.avgGpuMs) ? 'n/a' : `${p.avgGpuMs.toFixed(1)} ms`,
-        gpuFpsStr,
-        `${p.stutterPct.toFixed(1)}%`
+        p.abortedReason ? `${p.name} (перервано)` : p.name,
+        vram,
+        fmt(p.effAvgFps),
+        fmt(p.effLow1Fps),
+        p.hitchesPerMin.toFixed(1),
+        Number.isFinite(p.avgGpuMs) ? `${p.avgGpuMs.toFixed(1)} ms` : 'n/a',
+        `${fmt(p.avgFps)}${p.vsyncCapped ? ' (VSync)' : ''}`,
+        fmt(p.low1Fps),
+        timingLabel[p.timing] || p.timing
       ];
       cells.forEach((val, idx) => {
         const td = document.createElement('td');
         td.textContent = val;
-        if (idx === 2 && (p.vsyncCapped || p.vsyncQuantized)) td.className = 'text-warn';
-        if (idx === 3 && (p.id === 'p3_high' || p.id === 'p5_ultra7g') && p.stutterPct >= 15) {
-          td.className = 'text-danger';
-        }
-        if (idx === 8 && p.stutterPct >= 15) {
-          td.className = 'text-danger';
-        }
+        if (idx === 4 && p.hitchesPerMin >= 10) td.className = 'text-danger';
+        else if (idx === 4 && p.hitchesPerMin >= 3) td.className = 'text-warn';
+        if (idx === 6 && p.vsyncCapped) td.className = 'text-warn';
+        if (idx === 8 && p.timing === 'wall+gpu') td.className = 'text-warn';
         tr.appendChild(td);
       });
       this.el.repTableBody.appendChild(tr);
@@ -493,43 +505,73 @@ export class BenchUI {
       return better ? 'text-ok' : 'text-danger';
     };
 
+    const majorMinor = (v) => String(v || '').split('.').slice(0, 2).join('.');
+    if (majorMinor(other.v) !== majorMinor(curr.v || BENCH_VERSION)) {
+      throw new Error(`Різні версії тесту (${curr.v} і ${other.v}) — результати непорівнювані. Пройдіть однакову версію на обох ноутбуках.`);
+    }
+
+    const nameA = `Поточний (${curr.label})`;
+    const nameB = `Інший (${other.l})`;
+    // Symmetric relative difference; below TIE_THRESHOLD_PCT = tie (laptop run-to-run noise)
+    const verdict = (a, b, lowerIsBetter = false) => {
+      const va = Number(a) || 0;
+      const vb = Number(b) || 0;
+      if (va <= 0 && vb <= 0) return { w: 'tie', d: 0 };
+      const d = ((va - vb) / ((va + vb) / 2)) * 100;
+      if (Math.abs(d) < TIE_THRESHOLD_PCT) return { w: 'tie', d };
+      const aBetter = lowerIsBetter ? va < vb : va > vb;
+      return { w: aBetter ? 'A' : 'B', d };
+    };
+    const verdictText = (v) => (v.w === 'tie'
+      ? `рівні (різниця ${Math.abs(v.d).toFixed(1)}% — у межах похибки ±${TIE_THRESHOLD_PCT}%)`
+      : `краще ${v.w === 'A' ? nameA : nameB} (на ${Math.abs(v.d).toFixed(1)}%)`);
+
     const otherMap = Object.fromEntries(other.p.map((row) => [row[0], row]));
-    const rows = [
-      ['Кіберспорт / Легкі ігри (Index)', curr.esportsIndex, other.ei, pctDelta(curr.esportsIndex, other.ei), clsDelta(curr.esportsIndex, other.ei)],
-      ['Сучасні AAA-ігри (Index)', curr.aaaIndex, other.ai, pctDelta(curr.aaaIndex, other.ai), clsDelta(curr.aaaIndex, other.ai)],
-      ['Spillover Penalty (менше = краще)', `${curr.spilloverPenaltyPct}%`, `${other.sp}%`, `${(curr.spilloverPenaltyPct - other.sp).toFixed(1)} п.п.`, clsDelta(curr.spilloverPenaltyPct, other.sp, true)]
-    ];
+    const n1 = (v) => (Number.isFinite(v) ? Number(v).toFixed(1) : '—');
+    const rows = [];
+    const addRow = (metric, a, b, lowerIsBetter = false, suffix = '') => {
+      const v = verdict(a, b, lowerIsBetter);
+      rows.push([metric, `${n1(a)}${suffix}`, `${n1(b)}${suffix}`, pctDelta(a, b), v.w === 'tie' ? '' : clsDelta(a, b, lowerIsBetter)]);
+    };
+
+    addRow('Ігри, що влазять у 4 ГБ (оцінка P1+P2)', curr.fitScore, other.f);
+    addRow('Сучасна гра ~5 ГБ (оцінка P3)', curr.heavyScore, other.h);
+    if (curr.extremeScore != null && other.x != null) addRow('Гра ~6.5 ГБ (оцінка P4)', curr.extremeScore, other.x);
+    if (curr.spillPct != null && other.sp != null) addRow('Падіння 1% Low у грі 5 ГБ (менше = краще)', curr.spillPct, other.sp, true, '%');
+    if (curr.stabilityPct != null && other.st != null) addRow('Стабільність кінець/початок', curr.stabilityPct, other.st, false, '%');
 
     for (const p of curr.phases) {
       const o = otherMap[p.id];
       if (!o) continue;
-      rows.push([
-        `${p.shortName} · Avg FPS`,
-        p.avgFps.toFixed(1),
-        o[1].toFixed(1),
-        pctDelta(p.avgFps, o[1]),
-        clsDelta(p.avgFps, o[1])
-      ]);
-      rows.push([
-        `${p.shortName} · 1% Low FPS`,
-        p.low1Fps.toFixed(1),
-        o[2].toFixed(1),
-        pctDelta(p.low1Fps, o[2]),
-        clsDelta(p.low1Fps, o[2])
-      ]);
-      if (!Number.isNaN(p.avgGpuFps) && o[5] > 0) {
-        rows.push([
-          `${p.shortName} · GPU FPS (без VSync)`,
-          p.avgGpuFps.toFixed(1),
-          o[5].toFixed(1),
-          pctDelta(p.avgGpuFps, o[5]),
-          clsDelta(p.avgGpuFps, o[5])
-        ]);
-      }
+      addRow(`${p.shortName} · FPS`, p.effAvgFps, o[1]);
+      addRow(`${p.shortName} · 1% Low`, p.effLow1Fps, o[2]);
+      addRow(`${p.shortName} · фризів/хв (менше = краще)`, p.hitchesPerMin, o[3], true);
     }
 
-    const winnerAaa = curr.aaaIndex >= other.ai ? curr.label : other.l;
-    const winnerEsp = curr.esportsIndex >= other.ei ? curr.label : other.l;
+    const fitV = verdict(curr.fitScore, other.f);
+    const heavyV = verdict(curr.heavyScore, other.h);
+    const nameOf = (w) => (w === 'A' ? nameA : nameB);
+    let summary;
+    if (fitV.w === 'tie' && heavyV.w === 'tie') {
+      summary = 'Різниця в межах похибки — обирайте за іншими критеріями (стан, охолодження, екран, ціна).';
+    } else if (fitV.w === heavyV.w) {
+      summary = `Загалом швидший: ${nameOf(fitV.w)}.`;
+    } else if (heavyV.w === 'tie') {
+      summary = `${nameOf(fitV.w)} швидший в іграх, що влазять у 4 ГБ; у грі ~5 ГБ обидва рівні.`;
+    } else if (fitV.w === 'tie') {
+      summary = `${nameOf(heavyV.w)} швидший у сучасній грі ~5 ГБ; в іграх до 4 ГБ обидва рівні.`;
+    } else {
+      summary = `${nameOf(fitV.w)} швидший в іграх, що влазять у 4 ГБ (старіші / кіберспорт / низькі налаштування); ` +
+        `${nameOf(heavyV.w)} — у сучасних іграх, яким потрібно більше 4 ГБ відеопам'яті. Для нових AAA на 1080p вирішальна друга оцінка.`;
+    }
+
+    const warnings = [];
+    if (curr.mode !== (other.m === 'e' ? 'express' : 'full')) warnings.push('Різні режими (повний / швидкий) — порівнюйте лише спільні фази.');
+    if ((curr.preset === 'extreme' ? 'x' : 'u') !== other.pr) warnings.push('Різні профілі навантаження (Ultra / Extreme) — результати непорівнювані.');
+    if ((curr.cpuWorkers || 0) !== (other.c || 0)) warnings.push(`Різне навантаження CPU (${curr.cpuWorkers || 0} і ${other.c || 0} потоків).`);
+    if (curr.backend !== other.b) warnings.push(`Різні графічні бекенди браузера (${curr.backend} і ${other.b}).`);
+    if (curr.vramWall) warnings.push(`${nameA}: тест зупинено через вичерпання відеопам'яті.`);
+    if (other.vw) warnings.push(`${nameB}: тест зупинено через вичерпання відеопам'яті (~${other.vw} ГБ).`);
 
     const tableRows = rows
       .map(
@@ -540,8 +582,10 @@ export class BenchUI {
 
     this.el.compareResult.innerHTML = `
       <div class="compare-summary">
-        <div><strong>Для сучасних AAA-ігор краще:</strong> <span class="text-ok">${escapeHtml(winnerAaa)}</span></div>
-        <div><strong>Для кіберспорту / старих ігор краще:</strong> <span class="text-ok">${escapeHtml(winnerEsp)}</span></div>
+        <div><strong>Ігри, що влазять у 4 ГБ:</strong> ${escapeHtml(verdictText(fitV))}</div>
+        <div><strong>Сучасна гра ~5 ГБ текстур:</strong> ${escapeHtml(verdictText(heavyV))}</div>
+        <div><strong>Висновок:</strong> <span class="text-ok">${escapeHtml(summary)}</span></div>
+        ${warnings.map((w) => `<div class="text-warn">${escapeHtml(w)}</div>`).join('')}
       </div>
       <div class="table-wrap">
         <table class="data-table">
@@ -561,7 +605,7 @@ export class BenchUI {
 }
 
 function escapeHtml(str) {
-  return str
+  return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

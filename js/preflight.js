@@ -4,6 +4,8 @@
  * missing WebGL2 capabilities, and measures display refresh rate.
  */
 
+import { POOL_LAYERS } from './config.js';
+
 export async function runPreflight(renderer) {
   const gl = renderer.getContext();
 
@@ -65,7 +67,7 @@ export async function runPreflight(renderer) {
 
   const capabilitiesOk =
     maxTexUnits >= 8 &&
-    maxArrayLayers >= 16 &&
+    maxArrayLayers >= POOL_LAYERS &&
     maxTexSize >= 2048 &&
     hasHalfFloatRT;
 
@@ -82,6 +84,7 @@ export async function runPreflight(renderer) {
     webgpuStatus,
     powerInfo,
     refreshHz,
+    cpuThreads: navigator.hardwareConcurrency || 0,
     capabilitiesOk,
     screenCss: `${window.screen.width}×${window.screen.height} @ DPR ${window.devicePixelRatio.toFixed(2)}`
   };

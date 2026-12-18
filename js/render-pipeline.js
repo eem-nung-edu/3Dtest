@@ -2,12 +2,12 @@
  * NovaBench 3D — Fixed-1080p HDR Rendering Pipeline (Zero External Addons)
  *
  * Passes executed every frame (strictly internal 1920x1080):
- * 1. 3-Cascade Shadow Map (3 x 2048x2048 DepthTexture, Texel-Snapped Ortho Frustum)
- * 2. Main HDR Scene Pass (1920x1080 RGBA16F + DepthTexture)
+ * 1. 3-Cascade Shadow Map (3 x 2048x2048 DepthTexture, depth-only writes, texel-snapped)
+ * 2. Camera depth pre-pass + Main HDR Scene Pass (1920x1080 RGBA16F + DepthTexture)
  * 3. Half-Res Horizon SSAO (960x540) + 2-Pass Depth-Aware Bilateral Blur
- * 4. Half-Res 12-Step IGN Volumetric Light Shafts (960x540)
+ * 4. Half-Res Volumetric Light Shafts + Half-Res SSR (960x540)
  * 5. Jimenez Dual-Kawase 5-Level Bloom Pyramid (13-tap Karis Down + 9-tap Tent Up)
- * 6. Final Composite + ACES Filmic Tone Mapping + FXAA -> Display Canvas
+ * 6. Composite + ACES -> LDR RGBA8 target, then FXAA -> Display Canvas
  *
  * Zero per-frame heap allocations.
  */
@@ -30,7 +30,8 @@ import {
   SSR_FRAG,
   BLOOM_DOWNSAMPLE_FRAG,
   BLOOM_UPSAMPLE_FRAG,
-  COMPOSITE_FRAG
+  TONEMAP_FRAG,
+  FXAA_FRAG
 } from './shaders.js';
 
 export class RenderPipeline {
@@ -56,6 +57,7 @@ export class RenderPipeline {
     this._frustumCorners = Array.from({ length: 8 }, () => new THREE.Vector3());
     this._tmpCorner = new THREE.Vector3();
     this._csmMatrices = [new THREE.Matrix4(), new THREE.Matrix4(), new THREE.Matrix4()];
+    this._splits = [0, CSM_SPLITS[0], CSM_SPLITS[1], CSM_SPLITS[2]];
     this._subProj = new THREE.Matrix4();
 
     this._initTargets();
@@ -132,6 +134,16 @@ export class RenderPipeline {
       bw = Math.max(16, Math.floor(bw / 2));
       bh = Math.max(16, Math.floor(bh / 2));
     }
+
+    // 6. LDR tonemapped target (display-encoded RGBA8, luma in alpha) for the FXAA pass
+    this.ldrTarget = new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, {
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false
+    });
   }
 
   _initMaterials() {
@@ -221,16 +233,27 @@ export class RenderPipeline {
       depthWrite: false
     });
 
-    this.compositeMat = new THREE.ShaderMaterial({
+    this.tonemapMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: FULLSCREEN_VERT,
-      fragmentShader: COMPOSITE_FRAG,
+      fragmentShader: TONEMAP_FRAG,
       uniforms: {
         uSceneTex: { value: this.hdrTarget.texture },
         uAoTex: { value: this.ssaoBlurV.texture },
         uVolTex: { value: this.volTarget.texture },
         uSsrTex: { value: this.ssrTarget.texture },
-        uBloomTex: { value: this.bloomUp[0].texture },
+        uBloomTex: { value: this.bloomUp[0].texture }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+
+    this.fxaaMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: FXAA_FRAG,
+      uniforms: {
+        uLdrTex: { value: this.ldrTarget.texture },
         uTexelSize: { value: new THREE.Vector2(1 / RENDER_WIDTH, 1 / RENDER_HEIGHT) }
       },
       depthTest: false,
@@ -315,21 +338,27 @@ export class RenderPipeline {
     const renderer = this.renderer;
     const cam = this.benchScene.camera;
     const shadowScene = this.benchScene.shadowScene;
+    const masks = renderer.state.buffers;
 
     // 1. 3-Cascade Shadow Maps
-    const splits = [cam.near, CSM_SPLITS[0], CSM_SPLITS[1], CSM_SPLITS[2]];
+    const splits = this._splits;
+    splits[0] = cam.near;
     for (let i = 0; i < 3; i++) {
       this._computeCascadeMatrix(cam, splits[i], splits[i + 1], this._csmMatrices[i]);
       this.benchScene.csmUniforms.uLightSpaceMatrix.value.copy(this._csmMatrices[i]);
 
       renderer.setRenderTarget(this.csmTargets[i]);
+      masks.depth.setMask(true); // guarantee the clear is not masked by a previous material
       renderer.clear(false, true, false);
       renderer.render(shadowScene, cam);
     }
 
-    // 2. Main 1920x1080 HDR Scene Pass
+    // 2. Depth pre-pass + Main 1920x1080 HDR Scene Pass (same depth buffer, no clear between)
     renderer.setRenderTarget(this.hdrTarget);
+    masks.color.setMask(true);
+    masks.depth.setMask(true);
     renderer.clear(true, true, false);
+    renderer.render(this.benchScene.prepassScene, cam);
     renderer.render(this.benchScene.scene, cam);
 
     // 3. Half-Res SSAO + Bilateral Blur
@@ -392,8 +421,12 @@ export class RenderPipeline {
       upSrc = dst.texture;
     }
 
-    // 6. Final Composite + ACES + FXAA to Display Canvas
-    this.fsQuad.material = this.compositeMat;
+    // 6. Composite + ACES -> LDR, then FXAA to the display canvas
+    this.fsQuad.material = this.tonemapMat;
+    renderer.setRenderTarget(this.ldrTarget);
+    renderer.render(this.fsScene, this.fsCamera);
+
+    this.fsQuad.material = this.fxaaMat;
     renderer.setRenderTarget(null);
     renderer.render(this.fsScene, this.fsCamera);
   }
@@ -418,6 +451,7 @@ export class RenderPipeline {
     this.ssrTarget.dispose();
     for (const rt of this.bloomDown) rt.dispose();
     for (const rt of this.bloomUp) rt.dispose();
+    this.ldrTarget.dispose();
 
     this.ssaoMat.dispose();
     this.ssaoBlurMat.dispose();
@@ -425,7 +459,8 @@ export class RenderPipeline {
     this.ssrMat.dispose();
     this.bloomDownMat.dispose();
     this.bloomUpMat.dispose();
-    this.compositeMat.dispose();
+    this.tonemapMat.dispose();
+    this.fxaaMat.dispose();
     this.fsQuad.geometry.dispose();
   }
 }

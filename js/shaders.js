@@ -19,11 +19,10 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// 2. ANTI-DCC HIGH-ENTROPY PBR PROCEDURAL TEXTURE BAKER (2048x2048 per layer)
-//    Outputs: RGB = PBR Albedo (high-frequency stone/metal/tile/bark detail)
-//             A   = Roughness + micro-height grain
-//    Designed specifically so NVIDIA Ampere Delta Color Compression (DCC)
-//    cannot collapse texture tiles (~1.2-1.3x compression like real BC7 assets).
+// 2. ANTI-DCC HIGH-ENTROPY PROCEDURAL TEXTURE BAKER (2048x2048 R8 per layer)
+//    Output: R = height / albedo detail (colour comes from per-pool tint in the PBR shader).
+//    Per-pixel hash grain keeps render-target colour compression (DCC) from collapsing
+//    the data. Cheap: 9 hashes per texel (was ~37) — content only needs structure + entropy.
 // ---------------------------------------------------------------------------
 export const BAKER_FRAG = /* glsl */ `
 precision highp float;
@@ -34,6 +33,7 @@ out vec4 outColor;
 
 uniform float uSeed;
 uniform float uStyle; // 0: masonry, 1: brushed alloy, 2: weathered basalt, 3: carved panel
+uniform float uTexSize;
 
 // PCG3D integer hash — fast, zero periodic artifacts, high per-pixel entropy
 uvec3 pcg3d(uvec3 v) {
@@ -46,11 +46,6 @@ uvec3 pcg3d(uvec3 v) {
   v.y += v.z * v.x;
   v.z += v.x * v.y;
   return v;
-}
-
-vec3 hash33(vec3 p) {
-  uvec3 u = floatBitsToUint(p + 17.31);
-  return vec3(pcg3d(u)) * (1.0 / 4294967295.0);
 }
 
 float hash21(vec2 p, float seed) {
@@ -73,26 +68,13 @@ float valueNoise(vec2 p, float seed) {
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-float fbm(vec2 p, float seed) {
-  float v = 0.0;
-  float amp = 0.5;
-  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-  for (int i = 0; i < 4; i++) {
-    v += amp * valueNoise(p, seed + float(i) * 7.13);
-    p = rot * p * 2.03 + vec2(13.7, 9.2);
-    amp *= 0.5;
-  }
-  return v;
-}
-
 void main() {
   // Per-pixel integer coordinate guarantees uncompressible micro-entropy
-  vec2 px = floor(vUv * 2048.0);
-  vec3 micro = hash33(vec3(px, uSeed * 37.7 + uStyle * 5.0));
+  vec2 px = floor(vUv * uTexSize);
+  float micro = hash21(px, uSeed * 37.7 + uStyle * 5.0);
 
-  float macro = fbm(vUv * 12.0, uSeed);
-  float mid   = fbm(vUv * 48.0 + vec2(macro * 1.4), uSeed + 19.0);
-  float fine  = valueNoise(vUv * 256.0, uSeed + 41.0);
+  float macro = valueNoise(vUv * 12.0, uSeed);
+  float mid   = valueNoise(vUv * 48.0 + vec2(macro * 1.4), uSeed + 19.0);
 
   // Architectural tiling pattern depending on style
   vec2 gridUv = vUv * (uStyle < 1.5 ? vec2(8.0, 16.0) : vec2(12.0, 12.0));
@@ -103,24 +85,9 @@ void main() {
   float seam = smoothstep(0.0, 0.04, cell.x) * smoothstep(0.0, 0.04, 1.0 - cell.x)
              * smoothstep(0.0, 0.04, cell.y) * smoothstep(0.0, 0.04, 1.0 - cell.y);
 
-  // Deterministic rich palette per pool/layer (warm travertine, basalt, oxidized bronze, cyber concrete)
-  float hue = fract(uSeed * 0.16180339);
-  vec3 baseA = mix(vec3(0.32, 0.30, 0.28), vec3(0.58, 0.48, 0.38), hue);
-  vec3 baseB = mix(vec3(0.16, 0.21, 0.26), vec3(0.38, 0.26, 0.20), fract(hue * 2.37));
-  vec3 tint  = mix(baseA, baseB, smoothstep(0.25, 0.78, macro));
-
-  // Add subtle metallic/mineral veining & micro-grain (defeats GPU DCC block compression)
-  float detail = 0.55 + 0.35 * mid + 0.18 * fine;
-  vec3 albedo = tint * detail * mix(0.45, 1.0, seam);
-  albedo += (micro - 0.5) * 0.16; // Genuine high-entropy per-pixel grain
-  albedo = clamp(albedo, 0.03, 0.96);
-
-  // Roughness packed into Alpha [0.18 .. 0.95] with micro-variation
-  float rough = mix(0.86, 0.26, smoothstep(0.3, 0.85, macro * 0.6 + mid * 0.4));
-  if (uStyle > 0.5 && uStyle < 1.5) rough *= 0.68; // Metallic panels smoother
-  rough = clamp(rough + (micro.x - 0.5) * 0.22 + (1.0 - seam) * 0.15, 0.12, 0.96);
-
-  outColor = vec4(albedo, rough);
+  float v = (0.22 + 0.42 * macro + 0.30 * mid) * mix(0.45, 1.0, seam);
+  v += (micro - 0.5) * 0.18; // high-entropy per-pixel grain
+  outColor = vec4(clamp(v, 0.02, 0.98), 0.0, 0.0, 1.0);
 }
 `;
 
@@ -175,19 +142,42 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
+// 3B. CAMERA DEPTH PRE-PASS (like real forward+/deferred engines: each visible pixel is
+//     shaded once instead of once per overdraw layer). Fragment = CSM_DEPTH_FRAG with
+//     colorWrite=false; materials use polygonOffset so the main pass passes LessEqual
+//     even if the two vertex shaders round differently.
+// ---------------------------------------------------------------------------
+export const PREPASS_VERT = /* glsl */ `
+uniform float uTime;
+uniform float uIsFoliage;
+
+out vec2 vUv;
+
+void main() {
+  vUv = uv;
+  vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+  if (uIsFoliage > 0.5) {
+    float sway = sin(uTime * 1.8 + worldPos.x * 0.5 + worldPos.z * 0.4) * 0.14 * uv.y;
+    worldPos.x += sway;
+    worldPos.z += sway * 0.6;
+  }
+  gl_Position = projectionMatrix * (viewMatrix * worldPos);
+}
+`;
+
+// ---------------------------------------------------------------------------
 // 4. MAIN SCENE PBR + 3-CASCADE CSM + SAMPLER2DARRAY SHADER (GLSL3)
 //    - Cook-Torrance GGX + Schlick Fresnel + Procedural IBL
 //    - 1 Directional Sun with 3x2048 CSM + 9-tap Rotated Poisson PCF
 //    - 8 Dynamic Point Lights (torch/energy beacons)
-//    - Active sampler2DArray sampling with negative LOD bias (-0.85) so
-//      Mip 0 & Mip 1 (93.75% of VRAM) are genuinely read every frame!
+//    - R8 sampler2DArray, 3 layers per pixel + POM, native LOD (bias 0), colour from
+//      per-pool tint. VRAM pressure comes from allocation residency (WDDM pages whole
+//      allocations), not from touching every texel.
 // ---------------------------------------------------------------------------
 export const PBR_VERT = /* glsl */ `
 attribute float aLayerIndex;
 attribute float aMetalness;
 
-uniform float uLayerShift;
-uniform float uPoolLayers;
 uniform float uUvScale;
 
 out vec3 vWorldPos;
@@ -212,7 +202,7 @@ void main() {
   vWorldPos  = worldPos.xyz;
   vNormal    = normalize(normMat * normal);
   vUv        = uv * uUvScale;
-  vLayer     = mod(aLayerIndex + uLayerShift, uPoolLayers);
+  vLayer     = aLayerIndex;
   vMetal     = aMetalness;
   vViewDepth = -viewPos.z;
 
@@ -240,6 +230,8 @@ uniform vec3 uPointColor[8];
 uniform float uLodBias;
 uniform float uTime;
 uniform int uPomSteps;
+uniform float uPoolLayers;
+uniform vec3 uPoolTint;
 
 in vec3 vWorldPos;
 in vec3 vNormal;
@@ -378,42 +370,41 @@ void main() {
   vec3 viewTS = normalize(transpose(TBN) * V);
   float layerIdx = floor(vLayer + 0.5);
 
-  // Genuine AAA Parallax Occlusion Mapping (8 or 16 steps) using precomputed textureGrad
-  // (zero divergent-loop quad artifacts + 0.5x gradient scale = -1.0 LOD bias -> Mip 0–1 residency!)
-  vec2 gradX = duvdx * 0.5;
-  vec2 gradY = duvdy * 0.5;
+  // Parallax Occlusion Mapping (8 or 16 steps) with precomputed gradients (no divergent-loop
+  // derivative artifacts). Native LOD (bias 0) like games at native 1080p.
+  vec2 gradX = duvdx;
+  vec2 gradY = duvdy;
   int steps = max(uPomSteps, 4);
   float stepDepth = 1.0 / float(steps);
   vec2 parallaxDelta = (viewTS.xy / max(abs(viewTS.z), 0.25)) * 0.045 * stepDepth;
   vec2 curUv = vUv;
   float curDepth = 0.0;
-  vec4 pomSample = textureGrad(uTexArray, vec3(curUv, layerIdx), gradX, gradY);
-  float mapH = 1.0 - dot(pomSample.rgb, vec3(0.299, 0.587, 0.114));
+  float hA = textureGrad(uTexArray, vec3(curUv, layerIdx), gradX, gradY).r;
+  float mapH = 1.0 - hA;
 
   for (int i = 0; i < 16; i++) {
     if (i >= steps) break;
     if (curDepth >= mapH) break;
     curUv -= parallaxDelta;
     curDepth += stepDepth;
-    pomSample = textureGrad(uTexArray, vec3(curUv, layerIdx), gradX, gradY);
-    mapH = 1.0 - dot(pomSample.rgb, vec3(0.299, 0.587, 0.114));
+    hA = textureGrad(uTexArray, vec3(curUv, layerIdx), gradX, gradY).r;
+    mapH = 1.0 - hA;
   }
 
-  // Multi-layer PBR texture reads (primary + weathering detail + micro-roughness) -> high VRAM residency
-  vec4 texA = pomSample;
-  float nextLayer = mod(layerIdx + 5.0, 16.0);
-  float thirdLayer = mod(layerIdx + 11.0, 16.0);
-  vec4 texB = texture(uTexArray, vec3(curUv * 1.73 + vec2(0.31, 0.17), nextLayer), uLodBias);
-  vec4 texC = texture(uTexArray, vec3(curUv * 2.89 - vec2(0.19, 0.43), thirdLayer), uLodBias);
+  // Three texture reads per pixel from different layers (like albedo + detail + ORM maps in games)
+  float nextLayer = mod(layerIdx + 5.0, uPoolLayers);
+  float thirdLayer = mod(layerIdx + 11.0, uPoolLayers);
+  float hB = texture(uTexArray, vec3(curUv * 1.73 + vec2(0.31, 0.17), nextLayer), uLodBias).r;
+  float hC = texture(uTexArray, vec3(curUv * 2.89 - vec2(0.19, 0.43), thirdLayer), uLodBias).r;
 
-  vec3 albedoSRGB = mix(texA.rgb, texA.rgb * (0.68 + 0.64 * texB.rgb), 0.40);
-  albedoSRGB = mix(albedoSRGB, albedoSRGB * (0.80 + 0.40 * texC.rgb), 0.28);
-  vec3 albedo = pow(max(albedoSRGB, vec3(0.001)), vec3(2.2)); // Linear space
-  float rough = clamp(mix(mix(texA.a, texB.a, 0.28), texC.a, 0.22), 0.10, 0.95);
+  vec3 tint = uPoolTint * mix(0.82, 1.18, fract(layerIdx * 0.6180339));
+  vec3 albedoSRGB = tint * (0.45 + 0.75 * hA) * (0.80 + 0.40 * hB);
+  vec3 albedo = pow(clamp(albedoSRGB, vec3(0.001), vec3(0.96)), vec3(2.2)); // Linear space
+  float rough = clamp(mix(0.86, 0.24, hC) + (hB - 0.5) * 0.2, 0.10, 0.95);
   float metal = vMetal;
 
-  // Screen-space bump perturbation from POM-displaced luminance
-  float lum = dot(texA.rgb, vec3(0.299, 0.587, 0.114)) + 0.35 * dot(texC.rgb, vec3(0.299, 0.587, 0.114));
+  // Screen-space bump perturbation from POM-displaced height
+  float lum = hA + 0.35 * hC;
   float dhdx = dFdx(lum);
   float dhdy = dFdy(lum);
   float det = dot(dpdx, dp2perp);
@@ -473,8 +464,6 @@ void main() {
 export const FOLIAGE_VERT = /* glsl */ `
 attribute float aLayerIndex;
 uniform float uTime;
-uniform float uLayerShift;
-uniform float uPoolLayers;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -492,7 +481,7 @@ void main() {
   vWorldPos  = worldPos.xyz;
   vNormal    = normalize(mat3(modelMatrix * instanceMatrix) * normal);
   vUv        = uv;
-  vLayer     = mod(aLayerIndex + uLayerShift, uPoolLayers);
+  vLayer     = aLayerIndex;
   vViewDepth = -viewPos.z;
   gl_Position = projectionMatrix * viewPos;
 }
@@ -521,8 +510,8 @@ void main() {
   float lobes = 0.68 + 0.24 * cos(angle * 5.0) + 0.08 * sin(angle * 11.0);
   if (r > lobes) discard;
 
-  vec4 tex = texture(uTexArray, vec3(vUv * 2.0, floor(vLayer + 0.5)), -0.5);
-  vec3 leafBase = mix(vec3(0.07, 0.22, 0.08), vec3(0.24, 0.36, 0.10), tex.g);
+  float tex = texture(uTexArray, vec3(vUv * 2.0, floor(vLayer + 0.5))).r;
+  vec3 leafBase = mix(vec3(0.07, 0.22, 0.08), vec3(0.24, 0.36, 0.10), tex);
 
   vec3 N = normalize(gl_FrontFacing ? vNormal : -vNormal);
   vec3 V = normalize(cameraPosition - vWorldPos);
@@ -920,9 +909,10 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// 10. FINAL COMPOSITE + ACES FILMIC TONE MAPPING + FXAA
+// 10. COMPOSITE + ACES TONE MAPPING -> LDR target (luma in alpha), then FXAA pass.
+//     Two passes like in games: 5 reads/pixel + 9 reads/pixel instead of 45 reads/pixel.
 // ---------------------------------------------------------------------------
-export const COMPOSITE_FRAG = /* glsl */ `
+export const TONEMAP_FRAG = /* glsl */ `
 precision highp float;
 
 uniform sampler2D uSceneTex;
@@ -930,7 +920,6 @@ uniform sampler2D uAoTex;
 uniform sampler2D uVolTex;
 uniform sampler2D uSsrTex;
 uniform sampler2D uBloomTex;
-uniform vec2 uTexelSize;
 
 in vec2 vUv;
 out vec4 outColor;
@@ -953,20 +942,33 @@ vec3 sampleHdr(vec2 uv) {
   return col * mix(0.32, 1.0, ao) + ssr.rgb * 0.45 + vol + blm * 0.42;
 }
 
+void main() {
+  vec3 c = pow(acesFilm(sampleHdr(vUv) * 1.08), vec3(1.0 / 2.2)); // display encoding
+  outColor = vec4(c, dot(c, vec3(0.299, 0.587, 0.114)));
+}
+`;
+
+export const FXAA_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uLdrTex;
+uniform vec2 uTexelSize;
+
+in vec2 vUv;
+out vec4 outColor;
+
 float luma(vec3 c) {
   return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
 void main() {
-  // Lightweight FXAA in tonemapped space
-  vec3 cM  = acesFilm(sampleHdr(vUv) * 1.08);
-  vec3 cNW = acesFilm(sampleHdr(vUv + vec2(-1.0,  1.0) * uTexelSize) * 1.08);
-  vec3 cNE = acesFilm(sampleHdr(vUv + vec2( 1.0,  1.0) * uTexelSize) * 1.08);
-  vec3 cSW = acesFilm(sampleHdr(vUv + vec2(-1.0, -1.0) * uTexelSize) * 1.08);
-  vec3 cSE = acesFilm(sampleHdr(vUv + vec2( 1.0, -1.0) * uTexelSize) * 1.08);
-
-  float lM = luma(cM);
-  float lNW = luma(cNW), lNE = luma(cNE), lSW = luma(cSW), lSE = luma(cSE);
+  // Lightweight FXAA in tonemapped space (luma pre-stored in alpha)
+  vec4 cM  = texture(uLdrTex, vUv);
+  float lM = cM.a;
+  float lNW = texture(uLdrTex, vUv + vec2(-1.0,  1.0) * uTexelSize).a;
+  float lNE = texture(uLdrTex, vUv + vec2( 1.0,  1.0) * uTexelSize).a;
+  float lSW = texture(uLdrTex, vUv + vec2(-1.0, -1.0) * uTexelSize).a;
+  float lSE = texture(uLdrTex, vUv + vec2( 1.0, -1.0) * uTexelSize).a;
   float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
   float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
 
@@ -978,19 +980,16 @@ void main() {
   dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * uTexelSize;
 
   vec3 rgbA = 0.5 * (
-    acesFilm(sampleHdr(vUv + dir * (1.0 / 3.0 - 0.5)) * 1.08) +
-    acesFilm(sampleHdr(vUv + dir * (2.0 / 3.0 - 0.5)) * 1.08)
+    texture(uLdrTex, vUv + dir * (1.0 / 3.0 - 0.5)).rgb +
+    texture(uLdrTex, vUv + dir * (2.0 / 3.0 - 0.5)).rgb
   );
   vec3 rgbB = rgbA * 0.5 + 0.25 * (
-    acesFilm(sampleHdr(vUv + dir * -0.5) * 1.08) +
-    acesFilm(sampleHdr(vUv + dir *  0.5) * 1.08)
+    texture(uLdrTex, vUv + dir * -0.5).rgb +
+    texture(uLdrTex, vUv + dir *  0.5).rgb
   );
 
   float lB = luma(rgbB);
-  vec3 finalLinear = (lB < lMin || lB > lMax) ? rgbA : rgbB;
-
-  // sRGB output encoding
-  vec3 finalSrgb = pow(max(finalLinear, vec3(0.0)), vec3(1.0 / 2.2));
-  outColor = vec4(finalSrgb, 1.0);
+  // LDR target is already display-encoded (gamma 2.2), like a game's RGBA8 LDR buffer
+  outColor = vec4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0);
 }
 `;

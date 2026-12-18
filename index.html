@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>NovaBench 3D — Ігровий GPU &amp; VRAM Бенчмарк (Three.js r186)</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Fixed 1920x1080 internal render surface scaled cleanly to viewport -->
+  <canvas id="bench-canvas" width="1920" height="1080"></canvas>
+
+  <!-- SCREEN 1: PRE-FLIGHT DIAGNOSTICS -->
+  <section id="screen-preflight" class="overlay-screen">
+    <div class="card card-preflight">
+      <header class="card-header">
+        <div>
+          <h1>NovaBench 3D</h1>
+          <p class="subtitle">Реальний 1080p AAA-бенчмарк GPU &amp; VRAM Spillover (Three.js r186 · WebGL2)</p>
+        </div>
+        <button id="btn-fullscreen" class="btn btn-ghost" type="button" title="Повноекранний режим (F11)">
+          На весь екран (F11)
+        </button>
+      </header>
+
+      <div id="pf-optimus-alert" class="alert alert-danger" hidden>
+        <strong>УВАГА: Браузер працює НЕ на дискретній NVIDIA RTX!</strong>
+        <p>На ноутбуках Windows Optimus часто запускає Chrome/Edge на вбудованій графіці. Як виправити за 15 секунд:</p>
+        <ol>
+          <li>Відкрийте <strong>Параметри Windows → Система → Дисплей → Графіка</strong>.</li>
+          <li>Оберіть ваш браузер (Chrome або Edge) → <strong>Параметри → Висока продуктивність (NVIDIA GeForce RTX)</strong>.</li>
+          <li>Повністю закрийте й повторно відкрийте браузер на цій сторінці.</li>
+        </ol>
+      </div>
+
+      <div id="pf-power-alert" class="alert alert-warn" hidden>
+        <strong>УВАГА: Живлення від батареї!</strong>
+        <p id="pf-power-text"></p>
+      </div>
+
+      <div class="diag-grid">
+        <div class="diag-box diag-box-wide">
+          <span class="diag-label">Виявлена відеокарта (WebGL2 Renderer)</span>
+          <div class="gpu-row">
+            <strong id="pf-gpu-name">Перевірка...</strong>
+            <span id="pf-gpu-badge" class="badge">...</span>
+          </div>
+        </div>
+        <div class="diag-box">
+          <span class="diag-label">Частота екрана</span>
+          <strong id="pf-refresh">Вимірювання...</strong>
+        </div>
+        <div class="diag-box">
+          <span class="diag-label">Можливості WebGL2</span>
+          <strong id="pf-api">...</strong>
+        </div>
+        <div class="diag-box">
+          <span class="diag-label">Апаратний GPU-таймер</span>
+          <strong id="pf-timer">...</strong>
+        </div>
+        <div class="diag-box">
+          <span class="diag-label">WebGPU / DX12 драйвер</span>
+          <strong id="pf-webgpu">...</strong>
+        </div>
+        <div class="diag-box diag-box-wide">
+          <span class="diag-label">Екран ОС (внутрішній рендер завжди зафіксовано 1920×1080)</span>
+          <strong id="pf-screen">...</strong>
+        </div>
+      </div>
+
+      <div class="config-row">
+        <div class="field-stack">
+          <label class="field">
+            <span>Підпис ноутбука (для звіту та порівняння)</span>
+            <input
+              id="input-laptop-label"
+              type="text"
+              maxlength="32"
+              placeholder="Напр.: RTX 3050 4GB 75W або RTX 3050 6GB 50W"
+              autocomplete="off"
+            />
+          </label>
+          <label class="field">
+            <span>Профіль графічного навантаження</span>
+            <select id="select-load-preset">
+              <option value="ultra" selected>Ultra AAA 1080p (RTX 3050 / GTX 1060 — рекомендовано)</option>
+              <option value="extreme">Extreme AAA 1080p (для RTX 3060 / 4060+ або якщо 60 FPS)</option>
+            </select>
+          </label>
+        </div>
+
+        <fieldset class="mode-fieldset">
+          <legend>Тривалість прогону</legend>
+          <label class="mode-opt">
+            <input type="radio" name="run-mode" value="full" checked />
+            <span>
+              <strong>Повний (~4:00)</strong>
+              <small>Усі 5 фаз: 1.5 → 4.5 ГБ + Thermal + 6.8 ГБ стрес</small>
+            </span>
+          </label>
+          <label class="mode-opt">
+            <input type="radio" name="run-mode" value="express" />
+            <span>
+              <strong>Швидкий (~2:10)</strong>
+              <small>Усі VRAM-сходинки (1.5 → 6.8 ГБ) при браку часу</small>
+            </span>
+          </label>
+        </fieldset>
+      </div>
+
+      <div class="checklist-note">
+        <strong>Чекліст перед стартом на Новій Пошті:</strong>
+        підключіть рідний блок живлення · увімкніть режим <em>Performance / Найкраща продуктивність</em> · не згортайте вікно під час тесту. У <em>Диспетчері завдань → GPU</em> під час Фази 3 зверніть увагу на графік <em>Спільної пам'яті GPU (Shared)</em>.
+      </div>
+
+      <div class="smi-helper">
+        <div class="smi-head">
+          <strong>Живі MHz, Вати (TGP / Ліміт), °C та VRAM без встановлення програм:</strong>
+          <small>Натисніть кнопку → <code>Win+R</code> → <code>cmd</code> → <code>Ctrl+V</code> → <code>Enter</code></small>
+        </div>
+        <div class="smi-row">
+          <input
+            id="pf-smi-cmd"
+            type="text"
+            readonly
+            class="mono"
+            value="nvidia-smi --query-gpu=name,clocks.gr,power.draw,power.limit,temperature.gpu,memory.used,memory.total,utilization.gpu --format=csv -l 1"
+          />
+          <button id="btn-copy-smi" class="btn btn-ghost" type="button">Копіювати nvidia-smi</button>
+        </div>
+      </div>
+
+      <footer class="card-actions">
+        <button id="btn-start" class="btn btn-primary btn-lg" type="button" disabled>
+          Запустити 3D-бенчмарк (1920×1080)
+        </button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- SCREEN 2: LIVE BENCHMARK HUD -->
+  <section id="screen-running" class="hud-layer" hidden>
+    <div class="hud-top">
+      <div class="hud-phase">
+        <div class="hud-phase-row">
+          <strong id="hud-phase-name">Phase 0: Warmup</strong>
+          <span id="hud-timer" class="mono">Залишилось 3:00</span>
+        </div>
+        <div class="progress-track">
+          <div id="hud-progress-fill" class="progress-fill"></div>
+        </div>
+        <div id="hud-phase-desc" class="hud-desc"></div>
+      </div>
+
+      <button id="btn-abort" class="btn btn-danger-ghost" type="button">Зупинити (Esc)</button>
+    </div>
+
+    <div class="hud-bottom">
+      <div class="hud-metrics">
+        <div class="metric-pill">
+          <span>FPS</span>
+          <strong id="hud-fps" class="mono">—</strong>
+        </div>
+        <div class="metric-pill">
+          <span>Frame Time</span>
+          <strong id="hud-ms" class="mono">—</strong>
+        </div>
+        <div class="metric-pill">
+          <span>GPU Timer</span>
+          <strong id="hud-gpu-ms" class="mono">—</strong>
+        </div>
+        <div class="metric-pill">
+          <span>GPU Load</span>
+          <strong id="hud-gpu-load" class="mono">—</strong>
+        </div>
+        <div class="metric-pill">
+          <span>1% Low (live)</span>
+          <strong id="hud-low1" class="mono">—</strong>
+        </div>
+        <div class="metric-pill">
+          <span>VRAM Тесту</span>
+          <strong id="hud-vram" class="mono">—</strong>
+        </div>
+      </div>
+
+      <div class="spark-wrap">
+        <canvas id="hud-sparkline" width="320" height="72"></canvas>
+        <div class="spark-legend">
+          <span class="leg-60">16.6ms (60 FPS)</span>
+          <span class="leg-30">33.3ms (30 FPS)</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Async Time-Sliced GPU Baker overlay (prevents Windows TDR freeze illusion) -->
+    <div id="bake-overlay" class="bake-overlay" hidden>
+      <div class="bake-box">
+        <div id="bake-text" class="bake-text">Запікання PBR-текстур на GPU...</div>
+        <div class="progress-track progress-track-lg">
+          <div id="bake-bar-fill" class="progress-fill"></div>
+        </div>
+        <small>Генерація локально на відеокарті без завантаження з інтернету</small>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCREEN 3: FINAL REPORT CARD -->
+  <section id="screen-report" class="overlay-screen" hidden>
+    <div class="card card-report">
+      <header class="card-header">
+        <div>
+          <h2 id="rep-title">Звіт NovaBench 3D</h2>
+          <p id="rep-subtitle" class="subtitle"></p>
+        </div>
+        <div class="header-btns">
+          <button id="btn-open-compare" class="btn btn-primary" type="button">Порівняти 2 ноутбуки</button>
+          <button id="btn-rerun" class="btn btn-ghost" type="button">Запустити ще раз</button>
+        </div>
+      </header>
+
+      <div class="kpi-grid">
+        <div class="kpi-card kpi-highlight">
+          <span class="kpi-label">Сучасні AAA-ігри (Index)</span>
+          <strong id="rep-aaa" class="kpi-value mono">—</strong>
+          <small>Головний показник (враховує 4.5 ГБ VRAM та 1% Low)</small>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Кіберспорт / Легкі ігри</span>
+          <strong id="rep-esports" class="kpi-value mono">—</strong>
+          <small>Чиста потужність частот (75W) та шини (128-bit)</small>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">VRAM Spillover Penalty</span>
+          <strong id="rep-spillover" class="kpi-value mono">—</strong>
+          <small>Втрата 1% Low при 4.5 ГБ vs 1.5 ГБ (менше = краще)</small>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Thermal Stability (Фаза 4)</span>
+          <strong id="rep-thermal" class="kpi-value mono">—</strong>
+          <small>Останні 15 с проти перших 15 с (норма &gt; 92%)</small>
+        </div>
+      </div>
+
+      <div id="rep-diagnosis" class="diag-list"></div>
+
+      <div class="chart-section">
+        <div class="section-head">
+          <h3>Графік часу кадру (Frame Time ms) — рівна лінія = плавність, червоні піки = фрізи PCIe</h3>
+        </div>
+        <canvas id="rep-timeline-canvas" width="960" height="190"></canvas>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Фаза</th>
+              <th>VRAM тесту</th>
+              <th>Avg FPS</th>
+              <th>1% Low</th>
+              <th>0.1% Low</th>
+              <th>P99 ms</th>
+              <th>GPU ms</th>
+              <th>GPU Avg / 1%</th>
+              <th>Stutter %</th>
+            </tr>
+          </thead>
+          <tbody id="rep-table-body"></tbody>
+        </table>
+      </div>
+
+      <div class="code-share">
+        <label for="rep-compare-code"><strong>Код результату для порівняння з другим ноутбуком:</strong></label>
+        <div class="code-share-row">
+          <input id="rep-compare-code" type="text" readonly class="mono" />
+          <button id="btn-copy-code" class="btn btn-ghost" type="button">Копіювати код</button>
+          <button id="btn-export-json" class="btn btn-ghost" type="button">Скачати JSON</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SIDE-BY-SIDE COMPARISON MODAL -->
+  <dialog id="compare-dialog" class="modal-dialog">
+    <div class="modal-head">
+      <h3>Порівняння двох ноутбуків (Side-by-Side)</h3>
+      <button id="btn-close-compare" class="btn btn-ghost" type="button">Закрити</button>
+    </div>
+    <p class="subtitle">Вставте код <code>NB1:...</code>, скопійований після прогону на першому ноутбуці:</p>
+    <div class="compare-input-row">
+      <input id="compare-code-input" type="text" class="mono" placeholder="NB1:eyJsIjoiUlRYIDMwNTAg..." />
+      <button id="btn-run-compare" class="btn btn-primary" type="button">Порівняти</button>
+    </div>
+    <p id="compare-error" class="text-danger" hidden></p>
+    <div id="compare-result"></div>
+  </dialog>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

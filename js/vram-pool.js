@@ -1,43 +1,36 @@
 /**
- * NovaBench 3D — Async Time-Sliced GPU VRAM Pool Baker
+ * NovaBench 3D — Time-Sliced GPU Texture Unit Baker + Streaming Slot Table (v3)
  *
- * Pools are R8 (1 byte/texel = same bytes per texel as BC7/BC5/BC4 game textures, so texture
- * bandwidth per sample is game-like, not 4x higher as with RGBA8).
+ * A "unit" = WebGLArrayRenderTarget 2048 x 2048 x UNIT_LAYERS, R8 + full mip chain (42.67 MiB,
+ * about two game materials). Small units make paging / streaming as granular as in games
+ * (v2 used 170 MB pools -> one 20-45 ms spike per swap).
  *
- * Key engineering invariants verified against Three.js r186:
- * 1. Uses WebGLArrayRenderTarget(2048, 2048, POOL_LAYERS) with depthBuffer: false, stencilBuffer: false.
- * 2. Prevents O(N^2) mipmap regeneration bug in three.module.js (`updateRenderTargetMipmap`):
- *    - Allocates with `generateMipmaps: false` while baking layers 0..N-2.
- *    - Flips `generateMipmaps = true` ONLY for the final layer, so render() generates the full
- *      array mipmap chain ONCE, then sets `generateMipmaps = false` forever.
- * 3. Time-slices baking (BAKE_LAYERS_PER_FRAME layers per rAF + gl.flush) far below the 2 s TDR.
- * 4. High-entropy per-pixel hash defeats render-target colour compression (DCC).
+ * Invariants (Three.js r186):
+ * 1. generateMipmaps stays false while baking layers 0..N-2 and is flipped on only for the
+ *    last layer, so updateRenderTargetMipmap() builds the array mip chain exactly once.
+ * 2. Baking is time-sliced (BAKE_LAYERS_PER_FRAME layers per rAF + flush), far below TDR.
+ * 3. High-entropy per-texel hash defeats render-target colour compression (DCC).
  */
 
 import * as THREE from 'three';
-import {
-  POOL_TEX_SIZE,
-  POOL_LAYERS,
-  BAKE_LAYERS_PER_FRAME,
-  MB_PER_POOL
-} from './config.js';
-import { FULLSCREEN_VERT, BAKER_FRAG } from './shaders.js';
+import { UNIT_TEX_SIZE, UNIT_LAYERS, BAKE_LAYERS_PER_FRAME, UNIT_MB } from './config.js?v=3.0.0';
+import { FULLSCREEN_VERT, BAKER_FRAG } from './shaders.js?v=3.0.0';
 
 export class VramPoolManager {
   constructor(renderer) {
     this.renderer = renderer;
-    this.pools = []; // Array of THREE.WebGLArrayRenderTarget (R8)
+    this.units = []; // THREE.WebGLArrayRenderTarget (R8)
     this.maxAnisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
-    this.aborted = false;
-    this.generation = 0; // bumped on every create/dispose so bindings can detect stale textures
+    // Bake generation: abort()/disposeAll() bump it, so a bake coroutine suspended in
+    // `await nextFrame()` can never resume into a newer run (abort -> immediate restart race).
+    this.bakeGen = 0;
 
-    // Lightweight reusable offscreen bake scene
     this.bakeScene = new THREE.Scene();
     this.bakeCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.bakeUniforms = {
       uSeed: { value: 1.0 },
       uStyle: { value: 0.0 },
-      uTexSize: { value: POOL_TEX_SIZE }
+      uTexSize: { value: UNIT_TEX_SIZE }
     };
     this.bakeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -53,47 +46,35 @@ export class VramPoolManager {
   }
 
   get allocatedCount() {
-    return this.pools.length;
+    return this.units.length;
   }
 
   get allocatedMB() {
-    return this.pools.length * MB_PER_POOL;
+    return this.units.length * UNIT_MB;
   }
 
-  getTexture(poolIndex) {
-    if (this.pools.length === 0) return null;
-    return this.pools[poolIndex % this.pools.length].texture;
+  getTexture(unitIndex) {
+    const n = this.units.length;
+    return n === 0 ? null : this.units[((unitIndex % n) + n) % n].texture;
   }
 
   /**
-   * Progressively bakes pools until `targetCount` pools exist in GPU VRAM.
-   * Yields every BAKE_LAYERS_PER_FRAME layers so Windows TDR never fires.
-   * Returns { ok: boolean, error?: string, allocatedCount: number }
+   * Bakes units until `targetCount` exist. Yields every BAKE_LAYERS_PER_FRAME layers.
+   * Returns { ok, error?, allocatedCount }.
    */
-  async ensurePoolCount(targetCount, onProgress) {
-    this.aborted = false;
-    const gl = this.renderer.getContext();
+  async ensureUnitCount(targetCount, onProgress) {
+    const gen = ++this.bakeGen;
+    const renderer = this.renderer;
+    const gl = renderer.getContext();
+    const startCount = this.units.length;
+    if (startCount >= targetCount) return { ok: true, allocatedCount: startCount };
 
-    if (this.pools.length >= targetCount) {
-      return { ok: true, allocatedCount: this.pools.length };
-    }
+    const totalLayers = (targetCount - startCount) * UNIT_LAYERS;
+    let baked = 0;
+    const fail = (error) => ({ ok: false, error, allocatedCount: this.units.length });
 
-    const startCount = this.pools.length;
-    const totalLayersToBake = (targetCount - startCount) * POOL_LAYERS;
-    let bakedLayers = 0;
-
-    for (let poolIdx = startCount; poolIdx < targetCount; poolIdx++) {
-      if (this.aborted || gl.isContextLost()) {
-        return {
-          ok: false,
-          error: gl.isContextLost() ? 'webglcontextlost' : 'aborted',
-          allocatedCount: this.pools.length
-        };
-      }
-
-      // LinearMipmapLinearFilter set upfront, but generateMipmaps=false until the last layer
-      // (avoids regenerating the whole array mip chain after every layer).
-      const rt = new THREE.WebGLArrayRenderTarget(POOL_TEX_SIZE, POOL_TEX_SIZE, POOL_LAYERS, {
+    for (let u = startCount; u < targetCount; u++) {
+      const rt = new THREE.WebGLArrayRenderTarget(UNIT_TEX_SIZE, UNIT_TEX_SIZE, UNIT_LAYERS, {
         format: THREE.RedFormat,
         type: THREE.UnsignedByteType,
         minFilter: THREE.LinearMipmapLinearFilter,
@@ -105,100 +86,96 @@ export class VramPoolManager {
         stencilBuffer: false,
         anisotropy: this.maxAnisotropy
       });
+      this.units.push(rt);
 
-      this.pools.push(rt);
-      this.generation++;
+      for (let layer = 0; layer < UNIT_LAYERS; layer++) {
+        if (gen !== this.bakeGen) return fail('aborted');
+        if (gl.isContextLost()) return fail('webglcontextlost');
 
-      for (let layer = 0; layer < POOL_LAYERS; layer++) {
-        if (this.aborted || gl.isContextLost()) {
-          return {
-            ok: false,
-            error: gl.isContextLost() ? 'webglcontextlost' : 'aborted',
-            allocatedCount: this.pools.length
-          };
-        }
+        const isLast = layer === UNIT_LAYERS - 1;
+        this.bakeUniforms.uSeed.value = u * 31.7 + layer * 3.13 + 1.0;
+        this.bakeUniforms.uStyle.value = (u + layer) % 4;
+        if (isLast) rt.texture.generateMipmaps = true; // whole array mip chain, once
+        renderer.setRenderTarget(rt, layer);
+        renderer.render(this.bakeScene, this.bakeCamera);
+        if (isLast) rt.texture.generateMipmaps = false;
+        baked++;
 
-        const isLastLayer = layer === POOL_LAYERS - 1;
-        this.bakeUniforms.uSeed.value = poolIdx * 31.7 + layer * 3.13 + 1.0;
-        this.bakeUniforms.uStyle.value = (poolIdx + layer) % 4;
-
-        // r186: updateRenderTargetMipmap() runs at the END of renderer.render().
-        // Flip generateMipmaps=true BEFORE render() of the last layer so gl.generateMipmap
-        // executes EXACTLY ONCE for the whole array (all 12 mip levels), then lock it off.
-        if (isLastLayer) {
-          rt.texture.generateMipmaps = true;
-        }
-
-        this.renderer.setRenderTarget(rt, layer);
-        this.renderer.render(this.bakeScene, this.bakeCamera);
-
-        if (isLastLayer) {
-          rt.texture.generateMipmaps = false;
-          this.renderer.setRenderTarget(null);
-        }
-
-        bakedLayers++;
-
-        // Yield every BAKE_LAYERS_PER_FRAME layers to keep GPU command queues short
-        if (bakedLayers % BAKE_LAYERS_PER_FRAME === 0 || isLastLayer) {
-          this.renderer.setRenderTarget(null);
+        if (baked % BAKE_LAYERS_PER_FRAME === 0 || baked === totalLayers) {
+          renderer.setRenderTarget(null);
           gl.flush();
-
-          const glErr = gl.getError();
-          if (glErr === gl.OUT_OF_MEMORY) {
-            return {
-              ok: false,
-              error: 'GL_OUT_OF_MEMORY',
-              allocatedCount: this.pools.length
-            };
-          }
-
+          if (gl.getError() === gl.OUT_OF_MEMORY) return fail('GL_OUT_OF_MEMORY');
           if (onProgress) {
             onProgress({
-              bakedLayers,
-              totalLayersToBake,
-              poolsReady: isLastLayer ? poolIdx + 1 : poolIdx,
-              targetCount,
-              allocatedMB: (poolIdx + (layer + 1) / POOL_LAYERS) * MB_PER_POOL
+              bakedLayers: baked,
+              totalLayers,
+              unitsReady: isLast ? u + 1 : u,
+              targetCount
             });
           }
-
           await nextFrame();
         }
       }
     }
-
-    return { ok: true, allocatedCount: this.pools.length };
+    renderer.setRenderTarget(null);
+    return { ok: true, allocatedCount: this.units.length };
   }
 
-  /**
-   * Releases pools above `keepCount` (used when stepping down to the repeat phase).
-   */
+  /** Releases units above `keepCount` (stepping down to the repeat phase). */
   trimTo(keepCount) {
-    while (this.pools.length > keepCount) {
-      const rt = this.pools.pop();
-      rt.dispose();
-      this.generation++;
-    }
+    while (this.units.length > keepCount) this.units.pop().dispose();
   }
 
   abort() {
-    this.aborted = true;
+    this.bakeGen++;
   }
 
   disposeAll() {
-    this.aborted = true;
-    for (const rt of this.pools) {
-      rt.dispose();
-    }
-    this.pools.length = 0;
-    this.generation++;
+    this.bakeGen++;
+    for (const rt of this.units) rt.dispose();
+    this.units.length = 0;
   }
 
   destroy() {
     this.disposeAll();
     this.bakeQuad.geometry.dispose();
     this.bakeMat.dispose();
+  }
+}
+
+/**
+ * Streaming slot table: MATERIAL_SLOTS texture bindings -> unit indices.
+ * Hot set = `hot` consecutive units (mod total) starting at `start`. rotate() streams one unit
+ * out and the next cold one in, re-pointing ONLY the slots of the leaving unit (like a game
+ * replacing one material's textures), so the rest of the scene keeps its textures.
+ */
+export class TextureStreamer {
+  constructor(slotCount) {
+    this.slotUnit = new Int32Array(slotCount);
+    this.total = 0;
+    this.hot = 0;
+    this.start = 0;
+    this.version = 0;
+  }
+
+  reset(total, hot) {
+    this.total = Math.max(1, total);
+    this.hot = Math.max(1, Math.min(hot, this.total));
+    this.start = 0;
+    for (let i = 0; i < this.slotUnit.length; i++) this.slotUnit[i] = i % this.hot;
+    this.version++;
+  }
+
+  /** Returns true if bindings changed (only when cold units exist). */
+  rotate() {
+    if (this.total <= this.hot) return false;
+    const leaving = this.start;
+    const entering = (this.start + this.hot) % this.total;
+    this.start = (this.start + 1) % this.total;
+    const s = this.slotUnit;
+    for (let i = 0; i < s.length; i++) if (s[i] === leaving) s[i] = entering;
+    this.version++;
+    return true;
   }
 }
 

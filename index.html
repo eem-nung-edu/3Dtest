@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>NovaBench 3D — Ігровий GPU &amp; VRAM Бенчмарк (Three.js r186)</title>
-  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./style.css?v=3.0.0" />
   <script type="importmap">
     {
       "imports": {
@@ -23,8 +23,8 @@
     <div class="card card-preflight">
       <header class="card-header">
         <div>
-          <h1>NovaBench 3D</h1>
-          <p class="subtitle">Ігровий 1080p-бенчмарк GPU та відеопам'яті за ~3 хв (Three.js r186 · WebGL2 · v2.1)</p>
+          <h1>NovaBench 3D <small id="app-version" class="mono" style="font-size:0.5em;opacity:0.7"></small></h1>
+          <p class="subtitle">Ігровий 1080p-бенчмарк GPU та відеопам'яті за ~2,5 хв (Three.js r186 · WebGL2 · deferred-рендер як в UE4/UE5)</p>
         </div>
         <button id="btn-fullscreen" class="btn btn-ghost" type="button" title="Повноекранний режим (F11)">
           На весь екран (F11)
@@ -91,8 +91,8 @@
           <label class="field">
             <span>Профіль графічного навантаження</span>
             <select id="select-load-preset">
-              <option value="ultra" selected>Ultra AAA 1080p (RTX 3050 / GTX 1060 — рекомендовано)</option>
-              <option value="extreme">Extreme AAA 1080p (для RTX 3060 / 4060+ або якщо 60 FPS)</option>
+              <option value="game" selected>Ігровий 1080p High (RTX 3050 / 4050 — рекомендовано)</option>
+              <option value="extreme">Extreme 1080p (для RTX 3060 / 4060+)</option>
             </select>
           </label>
           <label class="field">
@@ -108,15 +108,15 @@
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="full" checked />
             <span>
-              <strong>Повний (~3:20)</strong>
-              <small>2.2 → 3.2 ГБ + гра 5 ГБ + гра 6.5 ГБ + повтор (стабільність)</small>
+              <strong>Повний (~2:30)</strong>
+              <small>База + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + повтор (стабільність)</small>
             </span>
           </label>
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="express" />
             <span>
-              <strong>Швидкий (~2:00)</strong>
-              <small>2.2 → 3.2 ГБ + гра 5 ГБ + повтор (без 6.5 ГБ)</small>
+              <strong>Швидкий (~1:30)</strong>
+              <small>База + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + повтор</small>
             </span>
           </label>
         </fieldset>
@@ -128,8 +128,9 @@
         2) однаковий порядок: спершу FurMark/OCCT (~1–2 хв, прогрів і артефакти), одразу потім цей тест — так обидві карти міряються гарячими, як у грі;
         3) якщо в BIOS/утиліті є MUX (<em>dGPU only / Ultimate</em>) — однакове положення на обох;
         4) Chrome або Edge однієї версії, <strong>вікно Інкогніто (1 вкладка)</strong>, закриті Discord / Steam / оверлеї; однаковий режим і профіль тесту;
-        5) <em>Диспетчер завдань → Продуктивність → Пам'ять</em>: кількість слотів (1 чи 2 канали — сильно впливає на гру 5 ГБ); на вкладці GPU під час фаз 3–4 дивіться <em>Спільна пам'ять GPU</em>;
-        6) різниця менше 5% = нічия; якщо є час — повторіть швидкий режим.
+        5) <em>Диспетчер завдань → Продуктивність → Пам'ять</em>: кількість слотів (1 чи 2 канали — впливає на кроки драбини понад VRAM); на вкладці GPU під час драбини дивіться, коли починає рости <em>Спільна пам'ять GPU</em>;
+        6) не згортайте вкладку під час тесту; тест сам рендерить кілька кадрів на оновлення екрана, тож частота екрана (60/144 Гц) на результат не впливає;
+        7) різниця менше 5% (для VRAM — менше 0.5 ГБ) = нічия; якщо є час — повторіть швидкий режим.
       </div>
 
       <div class="smi-helper">
@@ -193,7 +194,7 @@
           <strong id="hud-gpu-load" class="mono">—</strong>
         </div>
         <div class="metric-pill">
-          <span>Мін. FPS (live)</span>
+          <span>Мін. FPS (live, GPU)</span>
           <strong id="hud-low1" class="mono">—</strong>
         </div>
         <div class="metric-pill">
@@ -239,24 +240,24 @@
 
       <div class="kpi-grid">
         <div class="kpi-card kpi-highlight">
-          <span class="kpi-label">Сучасна гра ~5 ГБ (оцінка)</span>
-          <strong id="rep-aaa" class="kpi-value mono">—</strong>
-          <small>FPS-еквівалент: ½ Avg + ½ 1% Low, мінус штраф за фризи (фаза 3)</small>
+          <span class="kpi-label">Сучасна гра 4.5–5.5 ГБ (оцінка)</span>
+          <strong id="rep-modern" class="kpi-value mono">—</strong>
+          <small>FPS-еквівалент: ½ Avg + ½ 1% Low (за часом), мінус штраф за фризи (кроки 4.5 і 5.5 ГБ)</small>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Ігри, що влазять у 4 ГБ (оцінка)</span>
-          <strong id="rep-esports" class="kpi-value mono">—</strong>
-          <small>Чиста швидкість GPU, шини та ліміту потужності (фази 1–2)</small>
+          <span class="kpi-label">Швидкість GPU (гра влазить у VRAM)</span>
+          <strong id="rep-speed" class="kpi-value mono">—</strong>
+          <small>GPU + шина пам'яті + ліміт потужності (база 2.0 ГБ)</small>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Падіння 1% Low у грі 5 ГБ</span>
-          <strong id="rep-spillover" class="kpi-value mono">—</strong>
-          <small>Фаза 3 проти фази 1 (менше = краще; велике = бракує VRAM)</small>
+          <span class="kpi-label">Ефективна VRAM для гри, ГБ на кадр</span>
+          <strong id="rep-knee" class="kpi-value mono">—</strong>
+          <small>Найбільший робочий набір кадру, який ще йде плавно (драбина VRAM)</small>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Стабільність (кінець / початок)</span>
           <strong id="rep-thermal" class="kpi-value mono">—</strong>
-          <small>Фаза 5 проти фази 1, та сама сцена (норма ≥ 93%)</small>
+          <small>Повтор проти бази, ті самі кадри (норма ≥ 93%)</small>
         </div>
       </div>
 
@@ -264,7 +265,7 @@
 
       <div class="chart-section">
         <div class="section-head">
-          <h3>Графік часу кадру (wall-clock, ms) — рівна лінія = плавність, червоні піки = фризи</h3>
+          <h3>Графік часу кадру (GPU-таймер, ms) — рівна лінія = плавність, червоні піки = фризи</h3>
         </div>
         <canvas id="rep-timeline-canvas" width="960" height="190"></canvas>
       </div>
@@ -274,14 +275,14 @@
           <thead>
             <tr>
               <th>Фаза</th>
-              <th>VRAM тесту</th>
+              <th>Кадр VRAM</th>
               <th>FPS</th>
-              <th>1% Low</th>
-              <th>Фризів/хв</th>
-              <th>GPU ms</th>
-              <th>Wall FPS</th>
-              <th>Wall 1% Low</th>
-              <th>Джерело</th>
+              <th>1% Low (час)</th>
+              <th>1% Low (кадри)</th>
+              <th>Фризи, % часу</th>
+              <th>Кадр, ms</th>
+              <th>GPU зайнята</th>
+              <th>Оцінка</th>
             </tr>
           </thead>
           <tbody id="rep-table-body"></tbody>
@@ -305,15 +306,15 @@
       <h3>Порівняння двох ноутбуків (Side-by-Side)</h3>
       <button id="btn-close-compare" class="btn btn-ghost" type="button">Закрити</button>
     </div>
-    <p class="subtitle">Вставте код <code>NB2:...</code>, скопійований після прогону на першому ноутбуці:</p>
+    <p class="subtitle">Вставте код <code>NB3:...</code>, скопійований після прогону на першому ноутбуці:</p>
     <div class="compare-input-row">
-      <input id="compare-code-input" type="text" class="mono" placeholder="NB2:eyJ2IjoiMi4wLjAiLCJsIjoi..." />
+      <input id="compare-code-input" type="text" class="mono" placeholder="NB3:eyJ2IjoiMy4wLjAiLCJsIjoi..." />
       <button id="btn-run-compare" class="btn btn-primary" type="button">Порівняти</button>
     </div>
     <p id="compare-error" class="text-danger" hidden></p>
     <div id="compare-result"></div>
   </dialog>
 
-  <script type="module" src="./js/main.js"></script>
+  <script type="module" src="./js/main.js?v=3.0.0"></script>
 </body>
 </html>

@@ -4,7 +4,16 @@
  * missing WebGL2 capabilities, and measures display refresh rate.
  */
 
-import { POOL_LAYERS } from './config.js';
+import { UNIT_LAYERS, UNIT_TEX_SIZE } from './config.js?v=3.0.0';
+
+function detectBrowser() {
+  const ua = navigator.userAgent || '';
+  const m = ua.match(/(Edg|OPR|Chrome|Firefox|Version)\/(\d+)/g);
+  if (!m) return '?';
+  const pick = (name) => m.find((s) => s.startsWith(name + '/'));
+  const hit = pick('Edg') || pick('OPR') || pick('Chrome') || pick('Firefox') || pick('Version');
+  return hit.replace('Edg/', 'Edge ').replace('OPR/', 'Opera ').replace('Version/', 'Safari ').replace('/', ' ');
+}
 
 export async function runPreflight(renderer) {
   const gl = renderer.getContext();
@@ -33,6 +42,7 @@ export async function runPreflight(renderer) {
   const maxTexUnits = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS);
   const maxArrayLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
   const maxTexSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  const maxDrawBuffers = gl.getParameter(gl.MAX_DRAW_BUFFERS);
   const maxAniso = renderer.capabilities.getMaxAnisotropy();
   const hasTimerQuery = Boolean(gl.getExtension('EXT_disjoint_timer_query_webgl2'));
   const hasHalfFloatRT = Boolean(gl.getExtension('EXT_color_buffer_float'));
@@ -67,8 +77,9 @@ export async function runPreflight(renderer) {
 
   const capabilitiesOk =
     maxTexUnits >= 8 &&
-    maxArrayLayers >= POOL_LAYERS &&
-    maxTexSize >= 2048 &&
+    maxArrayLayers >= UNIT_LAYERS &&
+    maxTexSize >= UNIT_TEX_SIZE &&
+    maxDrawBuffers >= 3 &&
     hasHalfFloatRT;
 
   return {
@@ -84,6 +95,8 @@ export async function runPreflight(renderer) {
     webgpuStatus,
     powerInfo,
     refreshHz,
+    maxDrawBuffers,
+    browser: detectBrowser(),
     cpuThreads: navigator.hardwareConcurrency || 0,
     capabilitiesOk,
     screenCss: `${window.screen.width}×${window.screen.height} @ DPR ${window.devicePixelRatio.toFixed(2)}`

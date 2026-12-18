@@ -1,56 +1,68 @@
 /**
- * NovaBench 3D — Telemetry, Hardware GPU Timer, Scoring & Comparison Codec (v2)
+ * NovaBench 3D — Telemetry, GPU Timer, Scoring & Comparison Codec (v3)
  *
- * Measurement model (why two clocks):
- *  - Wall clock (rAF deltas) = what the player sees, includes driver/PCIe/CPU stalls,
- *    but every delta is a multiple of the display VSync interval (60 vs 144 Hz differ).
- *  - GPU timer (EXT_disjoint_timer_query_webgl2) = exact GPU work per frame, VSync-free,
- *    but blind to stalls outside the GPU command stream.
- *  => Avg / 1% Low come from the GPU timer, unless the wall clock is slower than the
- *     VSync-quantized GPU time can explain (then the frame rate is limited by something
- *     else and the wall clock is used). Stalls are counted from the wall clock as
- *     hitches (> max(60 ms, 3x median GPU frame)) — VSync alone can never produce them.
- *
- * Buffers are pre-allocated once so GC never pollutes the hot loop.
+ * Measurement model:
+ *  - Frames are rendered offscreen, K per display refresh, so the GPU never waits for VSync.
+ *    Every frame has its own EXT_disjoint_timer_query_webgl2 sample (exact GPU frame time).
+ *  - Per-frame series = GPU timer (fallback: refresh interval / K when no timer).
+ *  - Avg FPS, 1% Low (CapFrameX: mean of the worst 1% of frames), 1% Low by time (worst
+ *    frames covering 1% of the time — not biased towards the faster card), stutter time
+ *    (CapFrameX: frame > 2.5x moving average), time beyond 33.3 ms (The Tech Report).
+ *  - GPU busy % = GPU time / wall time: < 90% means something other than the GPU limited it.
+ *  - Display-refresh gaps > max(100 ms, 4x median) are stalls outside the GPU timer.
+ * Buffers are pre-allocated once; queries and profiler records are pooled (no GC in the loop).
  */
 
 import {
   MAX_PHASE_FRAMES,
+  MAX_PHASE_RAFS,
   BENCH_VERSION,
   COMPARE_PREFIX,
-  HITCH_MIN_MS,
-  HITCH_MEDIAN_MULT
-} from './config.js';
+  STUTTER_FACTOR,
+  STUTTER_WINDOW,
+  STUTTER_MIN_EXTRA_MS,
+  STALL_MIN_MS,
+  BEYOND_MS,
+  KNEE_SCORE_RATIO,
+  KNEE_LOW_RATIO,
+  KNEE_STUTTER_PCT,
+  MODERN_STEPS_GB
+} from './config.js?v=3.0.0';
 
-const MAX_PENDING_QUERIES = 12;
+const QUERY_RING = 64; // >= MAX_FRAMES_PER_RAF x frames of GPU latency
 
-/**
- * Asynchronous ring of EXT_disjoint_timer_query_webgl2 queries. Never stalls the pipeline.
- * Each query carries the frame tag it belongs to, so samples of settle frames can be dropped.
- */
+/** Ring of TIME_ELAPSED queries (pooled), never stalls the pipeline. */
 export class GpuTimerRing {
   constructor(gl) {
     this.gl = gl;
     this.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
     this.enabled = Boolean(this.ext);
-    this.pendingQ = [];
-    this.pendingTag = [];
+    this.ringQ = new Array(QUERY_RING).fill(null);
+    this.ringTag = new Float64Array(QUERY_RING);
+    this.head = 0; // oldest pending
+    this.count = 0;
+    this.free = [];
     this.activeQuery = null;
     this.activeTag = 0;
-    this.discarded = 0; // samples thrown away because GPU_DISJOINT fired
-    this.skipped = 0; // frames without a query (driver lagging > MAX_PENDING_QUERIES)
-    this._rollBuf = new Float32Array(16);
+    this.lastDisjoint = false;
+    this.discarded = 0;
+    this.skipped = 0;
+    this._rollBuf = new Float32Array(32);
     this._rollHead = 0;
     this._rollCount = 0;
   }
 
+  _acquire() {
+    return this.free.length > 0 ? this.free.pop() : this.gl.createQuery();
+  }
+
   begin(tag) {
     if (!this.enabled || this.activeQuery) return;
-    if (this.pendingQ.length >= MAX_PENDING_QUERIES) {
+    if (this.count >= QUERY_RING) {
       this.skipped++;
       return;
     }
-    const q = this.gl.createQuery();
+    const q = this._acquire();
     if (!q) return;
     this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
     this.activeQuery = q;
@@ -60,15 +72,16 @@ export class GpuTimerRing {
   end() {
     if (!this.enabled || !this.activeQuery) return;
     this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
-    this.pendingQ.push(this.activeQuery);
-    this.pendingTag.push(this.activeTag);
+    const slot = (this.head + this.count) % QUERY_RING;
+    this.ringQ[slot] = this.activeQuery;
+    this.ringTag[slot] = this.activeTag;
+    this.count++;
     this.activeQuery = null;
   }
 
   /**
-   * Non-blocking poll; calls onSample(ms, tag) for every finished query, in order.
-   * Reads GPU_DISJOINT_EXT exactly once per call (reading resets it) and exposes it as
-   * `lastDisjoint` so the PassProfiler can use the same flag.
+   * Non-blocking poll; onSample(ms, tag) for every finished query, in order. Reads
+   * GPU_DISJOINT_EXT once per call and exposes it as `lastDisjoint` for the PassProfiler.
    */
   poll(onSample) {
     this.lastDisjoint = false;
@@ -76,23 +89,24 @@ export class GpuTimerRing {
     const gl = this.gl;
     if (gl.getParameter(this.ext.GPU_DISJOINT_EXT)) {
       this.lastDisjoint = true;
-      this.discarded += this.pendingQ.length;
+      this.discarded += this.count;
       this._dropPending();
       return;
     }
-    if (this.pendingQ.length === 0) return;
-    while (this.pendingQ.length > 0) {
-      const q = this.pendingQ[0];
+    while (this.count > 0) {
+      const q = this.ringQ[this.head];
       if (!gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) break;
       const ns = gl.getQueryParameter(q, gl.QUERY_RESULT);
-      gl.deleteQuery(q);
-      this.pendingQ.shift();
-      const tag = this.pendingTag.shift();
+      const tag = this.ringTag[this.head];
+      this.ringQ[this.head] = null;
+      this.free.push(q);
+      this.head = (this.head + 1) % QUERY_RING;
+      this.count--;
       if (ns > 0 && ns < 1e10) {
         const ms = ns * 1e-6;
         this._rollBuf[this._rollHead] = ms;
-        this._rollHead = (this._rollHead + 1) & 15;
-        if (this._rollCount < 16) this._rollCount++;
+        this._rollHead = (this._rollHead + 1) & 31;
+        if (this._rollCount < 32) this._rollCount++;
         if (onSample) onSample(ms, tag);
       }
     }
@@ -106,9 +120,13 @@ export class GpuTimerRing {
   }
 
   _dropPending() {
-    for (const q of this.pendingQ) this.gl.deleteQuery(q);
-    this.pendingQ.length = 0;
-    this.pendingTag.length = 0;
+    while (this.count > 0) {
+      this.free.push(this.ringQ[this.head]);
+      this.ringQ[this.head] = null;
+      this.head = (this.head + 1) % QUERY_RING;
+      this.count--;
+    }
+    this.head = 0;
   }
 
   /** Drops in-flight queries (phase change). Counters survive until resetCounters(). */
@@ -120,7 +138,7 @@ export class GpuTimerRing {
       } catch {
         // context lost
       }
-      this.gl.deleteQuery(this.activeQuery);
+      this.free.push(this.activeQuery);
       this.activeQuery = null;
     }
     this._dropPending();
@@ -134,14 +152,13 @@ export class GpuTimerRing {
   }
 }
 
-export const PASS_NAMES = ['shadow', 'prepass', 'main', 'ssao', 'vol', 'ssr', 'taa', 'bloom', 'post'];
-const PASS_LABELS = ['тіні', 'pre-pass', 'основний', 'SSAO', "об'єм. світло", 'SSR', 'TAA', 'bloom', 'тонмап+FXAA'];
+export const PASS_NAMES = ['shadow', 'prepass', 'gbuffer', 'ssao', 'lighting', 'vol', 'ssr', 'taa', 'mblur', 'bloom', 'post'];
+const PASS_LABELS = ['тіні', 'pre-pass', 'G-buffer', 'SSAO', 'освітлення', "об'єм. світло", 'SSR', 'TAA', 'motion blur', 'bloom', 'тонмап+FXAA'];
 const MAX_PENDING_PROFILES = 3;
 
 /**
- * Per-pass GPU timing on every Nth frame (sequential TIME_ELAPSED queries — they cannot
- * overlap the whole-frame query, so a profiled frame replaces it; the pass sum is fed back
- * as that frame's GPU sample). Answers "what does this load actually stress?".
+ * Per-pass GPU timing on every Nth frame (sequential TIME_ELAPSED queries replace the whole-
+ * frame query of that frame; the pass sum is fed back as the frame's GPU sample).
  */
 export class PassProfiler {
   constructor(gl) {
@@ -149,8 +166,9 @@ export class PassProfiler {
     this.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
     this.enabled = Boolean(this.ext);
     this.pending = [];
+    this.recordPool = [];
+    this.freeQueries = [];
     this.cur = null;
-    this.curTag = 0;
     this.curPass = -1;
     this.sums = new Float64Array(PASS_NAMES.length);
     this.tmp = new Float64Array(PASS_NAMES.length);
@@ -162,20 +180,22 @@ export class PassProfiler {
   }
 
   beginFrame(tag) {
-    this.cur = new Array(PASS_NAMES.length).fill(null);
-    this.curTag = tag;
+    const rec = this.recordPool.pop() || { qs: new Array(PASS_NAMES.length).fill(null), tag: 0 };
+    rec.qs.fill(null);
+    rec.tag = tag;
+    this.cur = rec;
     this.curPass = -1;
   }
 
-  /** Called by the pipeline at the start of each pass. No-op when not profiling. */
+  /** Called by the pipeline at the start of each pass. */
   mark(passIdx) {
     if (!this.cur) return;
     const gl = this.gl;
     if (this.curPass >= 0) gl.endQuery(this.ext.TIME_ELAPSED_EXT);
     this.curPass = -1;
-    const q = gl.createQuery();
+    const q = this.freeQueries.pop() || gl.createQuery();
     if (!q) return;
-    this.cur[passIdx] = q;
+    this.cur.qs[passIdx] = q;
     gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
     this.curPass = passIdx;
   }
@@ -183,9 +203,17 @@ export class PassProfiler {
   endFrame() {
     if (!this.cur) return;
     if (this.curPass >= 0) this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
-    this.pending.push({ qs: this.cur, tag: this.curTag });
+    this.pending.push(this.cur);
     this.cur = null;
     this.curPass = -1;
+  }
+
+  _recycle(rec) {
+    for (let i = 0; i < rec.qs.length; i++) {
+      if (rec.qs[i]) this.freeQueries.push(rec.qs[i]);
+      rec.qs[i] = null;
+    }
+    this.recordPool.push(rec);
   }
 
   poll(disjoint, onTotal) {
@@ -196,9 +224,9 @@ export class PassProfiler {
       return;
     }
     while (this.pending.length > 0) {
-      const p = this.pending[0];
+      const rec = this.pending[0];
       let ready = true;
-      for (const q of p.qs) {
+      for (const q of rec.qs) {
         if (q && !gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) {
           ready = false;
           break;
@@ -206,26 +234,24 @@ export class PassProfiler {
       }
       if (!ready) break;
       let total = 0;
-      for (let i = 0; i < p.qs.length; i++) {
-        const q = p.qs[i];
-        let ms = 0;
-        if (q) {
-          ms = gl.getQueryParameter(q, gl.QUERY_RESULT) * 1e-6;
-          gl.deleteQuery(q);
-        }
+      for (let i = 0; i < rec.qs.length; i++) {
+        const q = rec.qs[i];
+        const ms = q ? gl.getQueryParameter(q, gl.QUERY_RESULT) * 1e-6 : 0;
         this.tmp[i] = ms;
         total += ms;
       }
       this.pending.shift();
+      const tag = rec.tag;
+      this._recycle(rec);
       if (total > 0 && total < 10000) {
         for (let i = 0; i < this.tmp.length; i++) this.sums[i] += this.tmp[i];
         this.count++;
-        if (onTotal) onTotal(total, p.tag);
+        if (onTotal) onTotal(total, tag);
       }
     }
   }
 
-  /** Average ms per pass since the last call (null if no profiled frames), then resets. */
+  /** Average ms per pass since the last call (null if none), then resets. */
   takeAverages() {
     if (this.count === 0) return null;
     const out = { frames: this.count };
@@ -238,7 +264,7 @@ export class PassProfiler {
   }
 
   _dropPending() {
-    for (const p of this.pending) for (const q of p.qs) if (q) this.gl.deleteQuery(q);
+    for (const rec of this.pending) this._recycle(rec);
     this.pending.length = 0;
   }
 
@@ -252,7 +278,7 @@ export class PassProfiler {
           // context lost
         }
       }
-      for (const q of this.cur) if (q) this.gl.deleteQuery(q);
+      this._recycle(this.cur);
       this.cur = null;
       this.curPass = -1;
     }
@@ -272,40 +298,81 @@ export function formatPassBreakdown(passMs) {
   return `${parts.join(' · ')} = ${total.toFixed(1)} мс`;
 }
 
-/** Sorted-copy statistics of the first `n` values of `buf` (ms). Uses `scratch` (no alloc). */
-function frameStats(buf, n, scratch) {
+/**
+ * Statistics of a per-frame series (ms, in frame order). `scratch` is reused for sorting.
+ * O(n log n) for the sort + O(n) for everything else.
+ */
+function seriesStats(buf, n, scratch) {
   const s = scratch.subarray(0, n);
   let sum = 0;
   for (let i = 0; i < n; i++) {
     s[i] = buf[i];
     sum += buf[i];
   }
-  s.sort();
-  const worstAvgFps = (frac) => {
+  s.sort(); // typed-array sort is numeric
+  const worstCountFps = (frac) => {
     const c = Math.max(1, Math.ceil(n * frac));
     let acc = 0;
     for (let i = n - c; i < n; i++) acc += s[i];
-    return 1000 / (acc / c);
+    return (1000 * c) / acc;
   };
+  // Worst frames covering `frac` of the total time
+  const worstTimeFps = (frac) => {
+    const target = sum * frac;
+    let acc = 0;
+    let c = 0;
+    for (let i = n - 1; i >= 0 && acc < target; i--) {
+      acc += s[i];
+      c++;
+    }
+    return (1000 * c) / acc;
+  };
+
+  // CapFrameX stutter: frame > factor x moving average of the previous window (running sum)
+  let win = 0;
+  let stutterMs = 0;
+  let stutterFrames = 0;
+  let beyondMs = 0;
+  for (let i = 0; i < n; i++) {
+    const v = buf[i];
+    if (i >= 8) {
+      const avg = win / Math.min(i, STUTTER_WINDOW);
+      if (v > avg * STUTTER_FACTOR && v > avg + STUTTER_MIN_EXTRA_MS) {
+        stutterMs += v;
+        stutterFrames++;
+      }
+    }
+    if (v > BEYOND_MS) beyondMs += v - BEYOND_MS;
+    win += v;
+    if (i >= STUTTER_WINDOW) win -= buf[i - STUTTER_WINDOW];
+  }
+
   const avgMs = sum / n;
   return {
+    sumMs: sum,
     avgMs,
     avgFps: 1000 / avgMs,
     medianMs: s[Math.floor(n * 0.5)],
     p99Ms: s[Math.min(n - 1, Math.floor(n * 0.99))],
     maxMs: s[n - 1],
-    low1Fps: worstAvgFps(0.01), // CapFrameX definition: average of the worst 1% frames
-    low01Fps: worstAvgFps(0.001)
+    low1Fps: worstCountFps(0.01),
+    low01Fps: worstCountFps(0.001),
+    low1TimeFps: worstTimeFps(0.01),
+    stutterPct: (stutterMs / sum) * 100,
+    stutterFrames,
+    beyondPct: (beyondMs / sum) * 100
   };
 }
 
-const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : 0);
+const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
+const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 
 export class MetricsRecorder {
   constructor() {
-    this.wallBuf = new Float32Array(MAX_PHASE_FRAMES);
     this.gpuBuf = new Float32Array(MAX_PHASE_FRAMES);
-    this.sortScratch = new Float32Array(MAX_PHASE_FRAMES);
+    this.wallEqBuf = new Float32Array(MAX_PHASE_FRAMES);
+    this.rafBuf = new Float32Array(MAX_PHASE_RAFS);
+    this.sortScratch = new Float32Array(Math.max(MAX_PHASE_FRAMES, MAX_PHASE_RAFS));
 
     this.sparkSize = 240;
     this.sparkBuf = new Float32Array(this.sparkSize);
@@ -316,18 +383,18 @@ export class MetricsRecorder {
     this.phaseResults = [];
     this.focusInterrupted = false;
     this.vramWallInfo = null;
-    this.frameBudgetMs = 1000 / 60;
     this.serial = 0;
     this.currentPhase = null;
+    this.timerEnabled = false;
     this._resetPhaseBuffers();
   }
 
-  resetRun(refreshHz) {
+  resetRun(timerEnabled) {
     this.phaseResults = [];
     this.timeline = [];
     this.focusInterrupted = false;
     this.vramWallInfo = null;
-    this.frameBudgetMs = 1000 / (refreshHz || 60);
+    this.timerEnabled = Boolean(timerEnabled);
     this.sparkBuf.fill(0);
     this.sparkHead = 0;
     this.sparkCount = 0;
@@ -336,65 +403,69 @@ export class MetricsRecorder {
   }
 
   _resetPhaseBuffers() {
-    this.phaseCount = 0;
+    this.frameCount = 0; // frames rendered in the measured window
     this.gpuCount = 0;
-    this.settleMs = 0;
-    this.settleElapsedMs = 0;
+    this.gpuSumMs = 0;
+    this.wallEqCount = 0;
+    this.rafCount = 0;
+    this.measuredWallMs = 0;
     this.settled = false;
     this.firstScoredSerial = Infinity;
-    this.phaseElapsedMs = 0;
     this.overflow = false;
   }
 
   beginPhase(phaseDef) {
     this.currentPhase = phaseDef;
     this._resetPhaseBuffers();
-    this.settleMs = Math.max(0, phaseDef.settleSec ?? 2) * 1000;
   }
 
-  /** Tag of the frame that is about to be rendered (pass to GpuTimerRing.begin). */
-  get frameTag() {
-    return this.serial;
+  /** Measurement window starts with the next frame (called by the runner at settle time). */
+  markSettled() {
+    if (this.settled || !this.currentPhase || !this.currentPhase.scored) return;
+    this.settled = true;
+    this.firstScoredSerial = this.serial;
   }
 
-  /** True once the current scored phase has passed its settle time. */
   get isSettled() {
-    return Boolean(this.currentPhase && this.currentPhase.scored && this.settled);
+    return this.settled;
   }
 
-  /** Hot path: one call per rendered frame with the wall delta (ms). Zero allocations. */
-  recordFrame(wallMs) {
-    this.sparkBuf[this.sparkHead] = wallMs;
+  /** Tag for the frame about to be rendered; counts it if inside the measured window. */
+  nextFrameTag() {
+    const tag = this.serial++;
+    if (this.settled) this.frameCount++;
+    return tag;
+  }
+
+  _spark(ms) {
+    this.sparkBuf[this.sparkHead] = ms;
     this.sparkHead = (this.sparkHead + 1) % this.sparkSize;
     if (this.sparkCount < this.sparkSize) this.sparkCount++;
+  }
 
-    const serial = this.serial++;
-    const phase = this.currentPhase;
-    if (!phase || !phase.scored) return;
-
-    // Time-based settle: discard the first `settleSec` after every phase transition
-    if (!this.settled) {
-      this.settleElapsedMs += wallMs;
-      if (this.settleElapsedMs >= this.settleMs) {
-        this.settled = true;
-        this.firstScoredSerial = serial + 1;
-      }
-      return;
-    }
-
-    if (this.phaseCount < MAX_PHASE_FRAMES) {
-      this.wallBuf[this.phaseCount++] = wallMs;
-      this.phaseElapsedMs += wallMs;
-    } else {
-      this.overflow = true;
+  /** One call per display refresh: wall delta (ms) and frames rendered in it. */
+  recordRaf(wallMs, framesInRaf) {
+    const perFrame = wallMs / Math.max(1, framesInRaf);
+    if (!this.timerEnabled) for (let i = 0; i < framesInRaf; i++) this._spark(perFrame);
+    if (!this.settled) return;
+    if (this.rafCount < MAX_PHASE_RAFS) this.rafBuf[this.rafCount++] = wallMs;
+    else this.overflow = true;
+    this.measuredWallMs += wallMs;
+    for (let i = 0; i < framesInRaf; i++) {
+      if (this.wallEqCount < MAX_PHASE_FRAMES) this.wallEqBuf[this.wallEqCount++] = perFrame;
+      else this.overflow = true;
     }
   }
 
   recordGpuSample(gpuMs, tag) {
-    const phase = this.currentPhase;
-    if (!phase || !phase.scored || !this.settled || tag < this.firstScoredSerial) return;
-    if (gpuMs > 0 && this.gpuCount < MAX_PHASE_FRAMES) {
+    if (!(gpuMs > 0)) return;
+    this._spark(gpuMs);
+    if (!this.settled || tag < this.firstScoredSerial) return;
+    if (this.gpuCount < MAX_PHASE_FRAMES) {
       this.gpuBuf[this.gpuCount++] = gpuMs;
+      this.gpuSumMs += gpuMs;
+    } else {
+      this.overflow = true;
     }
   }
 
@@ -417,58 +488,66 @@ export class MetricsRecorder {
    * Finalizes the current scored phase. Always clears `currentPhase`, so a second call
    * (e.g. OOM while entering the next phase) can never duplicate a result.
    */
-  finishPhase(vramMB, { hotVramMB = vramMB, abortedReason = null, passMs = null } = {}) {
+  finishPhase({ workingMB, allocMB, framesPerRaf, abortedReason = null, passMs = null }) {
     const phase = this.currentPhase;
     this.currentPhase = null;
     if (!phase || !phase.scored) return null;
 
-    const n = this.phaseCount;
     const base = {
       id: phase.id,
+      kind: phase.kind,
       index: phase.index,
       name: phase.name,
       shortName: phase.shortName,
-      vramMB,
-      hotVramMB,
-      frames: n,
+      hotGB: phase.hotGB,
+      workingMB,
+      allocMB,
+      framesPerRaf,
+      frames: this.frameCount,
       gpuFrames: this.gpuCount,
-      durationMs: this.phaseElapsedMs,
+      durationMs: Math.round(this.measuredWallMs),
       overflow: this.overflow,
       abortedReason,
       passMs
     };
 
-    if (n < 5) {
+    const useGpu = this.gpuCount >= 20 && this.gpuCount >= 0.5 * this.frameCount;
+    const n = useGpu ? this.gpuCount : this.wallEqCount;
+    if (n < 5 || this.measuredWallMs <= 0) {
       const empty = Object.assign(base, {
-        avgFps: 0, avgMs: 0, medianMs: 0, p99Ms: 0, maxMs: 0, low1Fps: 0, low01Fps: 0,
-        avgGpuMs: NaN, avgGpuFps: NaN, gpuMedianMs: NaN, gpu1LowFps: NaN, gpu01LowFps: NaN,
-        gpuP99Ms: NaN, quantWallMs: NaN, gpuCoverage: 0, hitches: 0, hitchesPerMin: 0
+        timing: 'none', avgFps: 0, avgMs: 0, medianMs: 0, p99Ms: 0, maxMs: 0, low1Fps: 0,
+        low01Fps: 0, low1TimeFps: 0, stutterPct: 0, beyondPct: 0, stalls: 0, stallsPerMin: 0,
+        busyPct: null, gpuCoverage: 0, score: 0
       });
       this.phaseResults.push(empty);
       return empty;
     }
 
-    const w = frameStats(this.wallBuf, n, this.sortScratch);
+    const st = seriesStats(useGpu ? this.gpuBuf : this.wallEqBuf, n, this.sortScratch);
 
-    let g = null;
-    let quantWallMs = NaN;
-    const gn = this.gpuCount;
-    if (gn >= 5) {
-      g = frameStats(this.gpuBuf, gn, this.sortScratch);
-      // Mean wall time a pure-GPU-bound frame would get under strict VSync (upper bound)
-      const T = this.frameBudgetMs;
-      let q = 0;
-      for (let i = 0; i < gn; i++) q += Math.max(1, Math.ceil(this.gpuBuf[i] / T - 0.03)) * T;
-      quantWallMs = q / gn;
+    // Stalls: display-refresh gaps far above the typical one (outside the GPU timer)
+    let stalls = 0;
+    if (this.rafCount >= 5) {
+      const r = this.sortScratch.subarray(0, this.rafCount);
+      r.set(this.rafBuf.subarray(0, this.rafCount));
+      r.sort();
+      const thr = Math.max(STALL_MIN_MS, 4 * r[Math.floor(this.rafCount / 2)]);
+      for (let i = 0; i < this.rafCount; i++) if (this.rafBuf[i] > thr) stalls++;
     }
+    const minutes = Math.max(this.measuredWallMs / 60000, 1e-6);
+    const stallsPerMin = stalls / minutes;
 
-    const hitchThreshold = Math.max(HITCH_MIN_MS, HITCH_MEDIAN_MULT * (g ? g.medianMs : w.medianMs));
-    let hitches = 0;
-    for (let i = 0; i < n; i++) if (this.wallBuf[i] > hitchThreshold) hitches++;
-    const minutes = Math.max(this.phaseElapsedMs / 60000, 1e-6);
+    // GPU busy: mean GPU frame time x frames rendered / wall time of the window
+    const busyPct = this.gpuCount > 0
+      ? Math.min(100, ((this.gpuSumMs / this.gpuCount) * this.frameCount / this.measuredWallMs) * 100)
+      : null;
 
-    // ~120 timeline points per phase (avg + max spike per bucket)
-    const buckets = Math.min(120, n);
+    const mult = Math.min(1, Math.max(0.5, 1 - st.stutterPct / 25 - stallsPerMin / 60));
+    const score = (0.5 * st.avgFps + 0.5 * st.low1TimeFps) * mult;
+
+    // ~100 timeline points per phase (avg + max per bucket, frame order)
+    const series = useGpu ? this.gpuBuf : this.wallEqBuf;
+    const buckets = Math.min(100, n);
     const step = n / buckets;
     for (let b = 0; b < buckets; b++) {
       const start = Math.floor(b * step);
@@ -476,7 +555,7 @@ export class MetricsRecorder {
       let bSum = 0;
       let bMax = 0;
       for (let k = start; k < end; k++) {
-        const v = this.wallBuf[k];
+        const v = series[k];
         bSum += v;
         if (v > bMax) bMax = v;
       }
@@ -484,82 +563,72 @@ export class MetricsRecorder {
     }
 
     const result = Object.assign(base, {
-      avgFps: w.avgFps,
-      avgMs: w.avgMs,
-      medianMs: w.medianMs,
-      p99Ms: w.p99Ms,
-      maxMs: w.maxMs,
-      low1Fps: w.low1Fps,
-      low01Fps: w.low01Fps,
-      avgGpuMs: g ? g.avgMs : NaN,
-      avgGpuFps: g ? g.avgFps : NaN,
-      gpuMedianMs: g ? g.medianMs : NaN,
-      gpu1LowFps: g ? g.low1Fps : NaN,
-      gpu01LowFps: g ? g.low01Fps : NaN,
-      gpuP99Ms: g ? g.p99Ms : NaN,
-      quantWallMs,
-      gpuCoverage: gn / n,
-      hitchThresholdMs: hitchThreshold,
-      hitches,
-      hitchesPerMin: hitches / minutes
+      timing: useGpu ? 'gpu' : 'wall',
+      avgFps: st.avgFps,
+      avgMs: st.avgMs,
+      medianMs: st.medianMs,
+      p99Ms: st.p99Ms,
+      maxMs: st.maxMs,
+      low1Fps: st.low1Fps,
+      low01Fps: st.low01Fps,
+      low1TimeFps: st.low1TimeFps,
+      stutterPct: st.stutterPct,
+      stutterFrames: st.stutterFrames,
+      beyondPct: st.beyondPct,
+      stalls,
+      stallsPerMin,
+      busyPct,
+      gpuCoverage: this.frameCount > 0 ? this.gpuCount / this.frameCount : 0,
+      score
     });
     this.phaseResults.push(result);
     return result;
   }
 
   /**
-   * Final report: per-phase effective numbers, two headline scores and diagnosis.
-   *  - fitScore   = games that fit into 4 GB (P1 60% + P2 40%)
-   *  - heavyScore = modern game with ~5 GB of textures (P3)
-   *  Phase score = (0.5 x Avg + 0.5 x 1% Low) x hitch multiplier (FPS-equivalent units).
+   * Final report:
+   *  - speedScore  = base phase (game fits into VRAM): GPU + memory bus + power limit
+   *  - modernScore = mean of ladder steps 4.5 and 5.5 GB (modern 1080p games)
+   *  - kneeGB      = largest per-frame working set that is still smooth
+   *  Phase score = (0.5 x Avg + 0.5 x 1% Low by time) x stutter/stall multiplier.
    */
-  buildFinalReport({ laptopLabel, modeId, presetId, cpuWorkers, preflight, gpuTimer }) {
-    const refreshHz = preflight?.refreshHz || 60;
-    let vsyncCappedPhases = 0;
-    let nonGpuLimitedPhases = 0;
-
-    for (const p of this.phaseResults) {
-      const hasGpu = Number.isFinite(p.avgGpuMs) && p.gpuFrames >= 20 && p.gpuCoverage >= 0.3;
-      p.vsyncCapped = hasGpu && p.avgFps >= refreshHz * 0.95 && p.avgGpuMs < (1000 / refreshHz) * 0.9;
-      // Wall clock slower than VSync quantization of the GPU time can explain -> not GPU-bound
-      p.nonGpuLimited = hasGpu && !p.vsyncCapped && p.avgMs > p.quantWallMs * 1.06 + 1.0;
-      if (!hasGpu) {
-        p.effAvgFps = p.avgFps;
-        p.effLow1Fps = p.low1Fps;
-      } else if (p.nonGpuLimited) {
-        p.effAvgFps = Math.min(p.avgFps, p.avgGpuFps);
-        p.effLow1Fps = Math.min(p.low1Fps, p.gpu1LowFps);
-      } else {
-        p.effAvgFps = p.avgGpuFps;
-        p.effLow1Fps = p.gpu1LowFps;
-      }
-      p.timing = !hasGpu ? 'wall' : (p.nonGpuLimited ? 'wall+gpu' : 'gpu');
-      const hitchMult = Math.min(1, Math.max(0.5, 1 - p.hitchesPerMin / 60));
-      p.score = p.frames >= 5 ? (0.5 * p.effAvgFps + 0.5 * p.effLow1Fps) * hitchMult : 0;
-      if (p.vsyncCapped) vsyncCappedPhases++;
-      if (p.nonGpuLimited) nonGpuLimitedPhases++;
-    }
-
+  buildFinalReport({ laptopLabel, modeId, presetId, cpuWorkers, preflight, gpuTimer, framesPerRaf }) {
+    const ok = (p) => Boolean(p && p.frames >= 5 && p.score > 0 && !p.abortedReason);
     const byId = Object.fromEntries(this.phaseResults.map((p) => [p.id, p]));
     const p1 = byId.p1_base;
-    const p2 = byId.p2_edge;
-    const p3 = byId.p3_game5;
-    const p4 = byId.p4_game7;
     const p5 = byId.p5_repeat;
+    const steps = this.phaseResults.filter((p) => p.kind === 'step').sort((a, b) => a.hotGB - b.hotGB);
     const wall = this.vramWallInfo;
-    const ok = (p) => Boolean(p && p.frames >= 5 && !p.abortedReason);
 
-    const fitScore = ok(p1) ? (ok(p2) ? p1.score * 0.6 + p2.score * 0.4 : p1.score) : 0;
-    const heavyScore = ok(p3) ? p3.score : 0;
-    const extremeScore = modeId === 'full' ? (ok(p4) ? p4.score : 0) : null;
+    const speedScore = ok(p1) ? p1.score : 0;
+    const modernSteps = MODERN_STEPS_GB.map((gb) => steps.find((s) => Math.abs(s.hotGB - gb) < 0.01));
+    const modernScore = modernSteps.every(Boolean)
+      ? modernSteps.reduce((acc, s) => acc + (ok(s) ? s.score : 0), 0) / modernSteps.length
+      : 0;
 
-    let spillPct = null;
-    if (ok(p1) && p1.effLow1Fps > 0) {
-      spillPct = ok(p3) ? Math.max(0, Math.min(100, (1 - p3.effLow1Fps / p1.effLow1Fps) * 100)) : (wall ? 100 : null);
+    // Knee: last smooth step before the first degraded one (relative to the first step)
+    let kneeGB = null;
+    let kneeFail = null;
+    const ref = steps.find(ok);
+    if (ref && ref === steps[0]) {
+      for (const s of steps) {
+        s.relScore = s.score / ref.score;
+        s.relLow = s.low1TimeFps / ref.low1TimeFps;
+        const smooth = ok(s) && s.relScore >= KNEE_SCORE_RATIO && s.relLow >= KNEE_LOW_RATIO && s.stutterPct < KNEE_STUTTER_PCT;
+        s.smooth = smooth;
+        if (!kneeFail) {
+          if (smooth) kneeGB = s.hotGB;
+          else kneeFail = s;
+        }
+      }
     }
-    const stabilityPct = ok(p1) && ok(p5) && p1.effAvgFps > 0 ? (p5.effAvgFps / p1.effAvgFps) * 100 : null;
+    const kneeAll = Boolean(steps.length && !kneeFail && kneeGB != null && !wall);
+    const stabilityPct = ok(p1) && ok(p5) ? (p5.avgFps / p1.avgFps) * 100 : null;
+    const scored = this.phaseResults.filter((p) => p.frames >= 5 && p.busyPct != null);
+    const minBusyPct = scored.length ? Math.min(...scored.map((p) => p.busyPct)) : null;
 
     const diagnosis = [];
+    const refreshHz = preflight?.refreshHz || 60;
     if (preflight && preflight.gpuClass !== 'dgpu') {
       diagnosis.push({ level: 'danger', text: `УВАГА: тест виконано не на дискретній NVIDIA/AMD GPU (${preflight.rendererStr}). Результат недійсний.` });
     }
@@ -567,41 +636,41 @@ export class MetricsRecorder {
       diagnosis.push({ level: 'danger', text: 'Тест ішов від батареї — GPU обмежена до 20–35 Вт. Результат недійсний, підключіть рідний блок живлення.' });
     }
     if (!gpuTimer?.enabled) {
-      diagnosis.push({ level: 'warn', text: 'Апаратний GPU-таймер недоступний: усі цифри за wall-clock (залежать від частоти екрана). Порівнюйте лише з ноутбуком з такою самою частотою екрана.' });
+      diagnosis.push({ level: 'warn', text: 'Апаратний GPU-таймер недоступний: час кадру оцінено як (інтервал оновлення екрана / кадрів на оновлення). Точність нижча.' });
     } else if (this.phaseResults.some((p) => p.frames >= 5 && p.gpuCoverage < 0.5)) {
       diagnosis.push({ level: 'warn', text: 'GPU-таймер пропустив понад половину кадрів у якійсь фазі (часті зміни частот / драйвер). Точність 1% Low знижена.' });
     }
-    if (vsyncCappedPhases > 0) {
-      diagnosis.push({ level: 'ok', text: `${vsyncCappedPhases} фаз(и) уперлися у VSync ${refreshHz} Гц — для них використано GPU-таймер (порівняння 60 і 144 Гц коректне).` });
+    if (minBusyPct != null && minBusyPct < 90) {
+      diagnosis.push({ level: 'warn', text: `GPU була завантажена лише на ${minBusyPct.toFixed(0)}% у якійсь фазі (обмежує CPU / драйвер / браузер). Для слабшої за потужністю карти результат може бути завищено.` });
+    } else if (minBusyPct != null) {
+      diagnosis.push({ level: 'ok', text: `Рендер поза екраном: ${framesPerRaf} кадр(и) на оновлення ${refreshHz} Гц, GPU завантажена ≥ ${minBusyPct.toFixed(0)}% — VSync не обмежував, ліміт потужності задіяно повністю.` });
     }
-    if (nonGpuLimitedPhases > 0) {
-      diagnosis.push({ level: 'warn', text: `У ${nonGpuLimitedPhases} фаз(ах) кадри повільніші, ніж робота GPU: обмежує процесор / драйвер / PCIe. Для цих фаз використано реальний (wall) FPS.` });
-    }
-
     if (wall) {
-      diagnosis.push({ level: 'danger', text: `Тест зупинено: відеопам'ять вичерпано (${wall.reason}) на ~${(wall.vramMB / 1024).toFixed(2)} ГБ. Попередні фази збережено; оцінка «гра ~5 ГБ» = 0, якщо фазу 3 не пройдено.` });
+      diagnosis.push({ level: 'danger', text: `Тест зупинено: відеопам'ять вичерпано (${wall.reason}) на ~${(wall.allocMB / 1024).toFixed(2)} ГБ. Попередні фази збережено.` });
     }
-    if (ok(p3)) {
-      const drop = spillPct ?? 0;
-      if (drop >= 35 || p3.hitchesPerMin >= 10) {
-        diagnosis.push({ level: 'danger', text: `Гра ~5 ГБ (фаза 3): 1% Low нижче бази на ${drop.toFixed(0)}%, фризів ${p3.hitchesPerMin.toFixed(1)}/хв — нестача відеопам'яті (типово для 4 ГБ). У реальних іграх: фризи або примусово низькі текстури.` });
-      } else if (drop >= 15 || p3.hitchesPerMin >= 3) {
-        diagnosis.push({ level: 'warn', text: `Гра ~5 ГБ (фаза 3): помірна просадка (1% Low −${drop.toFixed(0)}%, фризів ${p3.hitchesPerMin.toFixed(1)}/хв) — пам'ять працює впритул.` });
-      } else {
-        diagnosis.push({ level: 'ok', text: `Гра ~5 ГБ (фаза 3): відеопам'яті вистачає (1% Low −${drop.toFixed(0)}%, фризів ${p3.hitchesPerMin.toFixed(1)}/хв).` });
-      }
-    }
-    if (ok(p4)) {
-      diagnosis.push({ level: 'warn', text: `Гра ~6.5 ГБ (фаза 4, клас 8 ГБ): ${p4.effAvgFps.toFixed(1)} FPS, 1% Low ${p4.effLow1Fps.toFixed(1)}, фризів ${p4.hitchesPerMin.toFixed(1)}/хв. Це перевантажує обидві карти — дивіться, у кого деградація м'якша.` });
+    if (kneeFail) {
+      const lvl = kneeGB == null || kneeGB < 4.0 ? 'danger' : kneeGB < 5.0 ? 'warn' : 'ok';
+      diagnosis.push({
+        level: lvl,
+        text: `Ефективна відеопам'ять для гри ≈ ${kneeGB == null ? '< ' + steps[0].hotGB.toFixed(1) : kneeGB.toFixed(1)} ГБ на кадр. ` +
+          `На кроці ${kneeFail.hotGB.toFixed(1)} ГБ: FPS ${kneeFail.avgFps.toFixed(1)}, 1% Low ${kneeFail.low1TimeFps.toFixed(1)} ` +
+          `(${((kneeFail.relLow || 0) * 100 - 100).toFixed(0)}%), фризи ${kneeFail.stutterPct.toFixed(1)}% часу. ` +
+          'У реальних іграх понад цей обсяг: фризи або рушій сам знижує якість текстур (на FPS не видно).'
+      });
+    } else if (wall && kneeGB != null) {
+      diagnosis.push({ level: kneeGB < 4.0 ? 'danger' : 'warn', text: `Ефективна відеопам'ять для гри ≈ ${kneeGB.toFixed(1)} ГБ на кадр: наступний крок зупинено через вичерпання пам'яті.` });
+    } else if (kneeAll) {
+      diagnosis.push({ level: 'ok', text: `Драбина VRAM пройдена плавно до ${kneeGB.toFixed(1)} ГБ на кадр — відеопам'яті вистачає для всіх кроків тесту.` });
+    } else if (steps.length) {
+      diagnosis.push({ level: 'warn', text: 'Драбину VRAM не вдалося оцінити (перший крок не виміряно або перервано).' });
     }
     if (stabilityPct != null) {
-      if (stabilityPct < 93) {
-        diagnosis.push({ level: 'warn', text: `Наприкінці тесту швидкість ${stabilityPct.toFixed(1)}% від початкової — нагрів або ліміт потужності. Перевірте частоти/температуру у FurMark/OCCT.` });
-      } else {
-        diagnosis.push({ level: 'ok', text: `Стабільність: наприкінці тесту ${stabilityPct.toFixed(1)}% від початкової швидкості.` });
-      }
+      diagnosis.push(stabilityPct < 93
+        ? { level: 'warn', text: `Наприкінці тесту швидкість ${stabilityPct.toFixed(1)}% від початкової — нагрів або ліміт потужності. Перевірте частоти/температуру в nvidia-smi / FurMark.` }
+        : { level: 'ok', text: `Стабільність: наприкінці тесту ${stabilityPct.toFixed(1)}% від початкової швидкості (ті самі кадри).` });
     }
-    for (const p of [p1, p3]) {
+    const lastStep = steps.length ? steps[steps.length - 1] : null;
+    for (const p of [p1, kneeFail || lastStep]) {
       const txt = p && formatPassBreakdown(p.passMs);
       if (txt) diagnosis.push({ level: 'ok', text: `Розподіл GPU-часу, ${p.shortName}: ${txt}` });
     }
@@ -621,19 +690,20 @@ export class MetricsRecorder {
       label: (laptopLabel || '').trim() || shortGpuName(preflight?.rendererStr || 'Laptop'),
       gpu: preflight?.rendererStr || 'Unknown',
       backend: detectBackend(preflight?.rendererStr || ''),
+      browser: preflight?.browser || '?',
       mode: modeId,
-      preset: presetId || 'ultra',
+      preset: presetId,
       cpuWorkers: cpuWorkers || 0,
       cpuThreads: preflight?.cpuThreads || 0,
       refreshHz,
-      charging: preflight?.powerInfo?.charging ?? null,
-      fitScore: r1(fitScore),
-      heavyScore: r1(heavyScore),
-      extremeScore: extremeScore == null ? null : r1(extremeScore),
-      spillPct: spillPct == null ? null : r1(spillPct),
-      stabilityPct: stabilityPct == null ? null : r1(stabilityPct),
-      vsyncCappedPhases,
-      nonGpuLimitedPhases,
+      charging: preflight?.powerInfo?.supported ? preflight.powerInfo.charging : null,
+      framesPerRaf,
+      minBusyPct: r1(minBusyPct),
+      speedScore: r1(speedScore) ?? 0,
+      modernScore: r1(modernScore) ?? 0,
+      kneeGB,
+      kneeAll,
+      stabilityPct: r1(stabilityPct),
       vramWall: wall,
       focusInterrupted: this.focusInterrupted,
       gpuTimer: {
@@ -664,8 +734,8 @@ export function detectBackend(raw) {
 }
 
 /**
- * Compact URL-safe comparison code (`NB2:...`) to move a result to the other laptop
- * (Telegram / phone note). Contains the version and all run conditions.
+ * Compact URL-safe comparison code (`NB3:...`) to move a result to the other laptop.
+ * Contains the version and all run conditions.
  */
 export function encodeCompareCode(report) {
   const compact = {
@@ -673,24 +743,21 @@ export function encodeCompareCode(report) {
     l: report.label.slice(0, 32),
     g: shortGpuName(report.gpu),
     b: report.backend,
+    br: report.browser,
     m: report.mode === 'express' ? 'e' : 'f',
-    pr: report.preset === 'extreme' ? 'x' : 'u',
+    pr: report.preset === 'extreme' ? 'x' : 'g',
     c: report.cpuWorkers,
     hz: report.refreshHz,
-    f: report.fitScore,
-    h: report.heavyScore,
-    x: report.extremeScore,
-    sp: report.spillPct,
+    ch: report.charging == null ? -1 : (report.charging ? 1 : 0),
+    k: report.framesPerRaf,
+    bu: report.minBusyPct,
+    s: report.speedScore,
+    mo: report.modernScore,
+    kn: report.kneeGB,
+    ka: report.kneeAll ? 1 : 0,
     st: report.stabilityPct,
-    vw: report.vramWall ? r1(report.vramWall.vramMB / 1024) : 0,
-    p: report.phases.map((p) => [
-      p.id,
-      r1(p.effAvgFps),
-      r1(p.effLow1Fps),
-      r1(p.hitchesPerMin),
-      r1(p.avgGpuFps),
-      r1(p.avgFps)
-    ])
+    vw: report.vramWall ? r1(report.vramWall.allocMB / 1024) : 0,
+    p: report.phases.map((p) => [p.id, p.hotGB, r1(p.avgFps), r1(p.low1TimeFps), r2(p.stutterPct), r1(p.score)])
   };
   const bytes = new TextEncoder().encode(JSON.stringify(compact));
   let bin = '';
@@ -700,8 +767,8 @@ export function encodeCompareCode(report) {
 
 export function decodeCompareCode(rawStr) {
   const cleaned = (rawStr || '').trim();
-  if (cleaned.startsWith('NB1:')) {
-    throw new Error('Це код старої версії тесту (NB1). Пройдіть тест новою версією на обох ноутбуках.');
+  if (/^NB[12]:/.test(cleaned)) {
+    throw new Error('Це код старої версії тесту (NB1/NB2). Пройдіть тест новою версією на обох ноутбуках.');
   }
   if (!cleaned.startsWith(COMPARE_PREFIX)) {
     throw new Error(`Код має починатися з "${COMPARE_PREFIX}"`);

@@ -1,52 +1,64 @@
 /**
- * NovaBench 3D — Deterministic Interleaved Procedural Scene Builder
+ * NovaBench 3D — Deterministic Procedural Scene (v3)
  *
- * Key architectural guarantees:
- * 1. Spatial interleaving across all MAX_POOLS (40) sectors: every sector has instances in
- *    the foreground, midground and background, so every bound pool is referenced by every
- *    frame (WDDM must keep the whole allocation resident) and all layers are used.
- * 2. Invariance across phases: triangle count (~2.8M + foliage), draw calls, lighting and
- *    shader math are IDENTICAL in all phases. Only which pools are bound changes
- *    (total pools / hot pools / rotation), isolating VRAM & PCIe effects.
- * 3. Depth pre-pass mirror scene (each visible pixel shaded once, as in real engines).
- * 4. Deterministic PRNG (Mulberry32) + fixed CatmullRomCurve3 camera spline.
+ * 1. SECTORS (64) G-buffer materials x 4 texture arrays each = 256 texture bindings per frame,
+ *    so every texture unit of the hot working set (up to 6 GB) is referenced every frame.
+ *    Instances are spread over sectors with a coprime stride (idx * 37 mod 64): neighbouring
+ *    objects use different materials, every ring of the amphitheatre contains all sectors.
+ * 2. Invariance across phases: geometry, draw calls, lights and shader math are identical;
+ *    only the texture units behind the bindings change (working-set size / streaming).
+ * 3. Third-person camera (~2 m above the floor) walks a corridor between two colonnade rings
+ *    at a fixed speed: near walls and floor fill most of the screen, so high mip levels are
+ *    really sampled (texel density ~700 texels/m, LOD bias -0.5 as with TAA in games).
+ * 4. Depth pre-pass mirror scene + low-poly shadow proxies (shadow LOD).
+ * 5. Deterministic PRNG (Mulberry32) and analytic camera path (no arc-length lookups).
  */
 
 import * as THREE from 'three';
-import { MAX_POOLS, POOL_LAYERS, CSM_SPLITS, LOAD_PRESETS } from './config.js';
 import {
-  PBR_VERT,
-  PBR_FRAG,
+  SECTORS,
+  TEX_PER_MATERIAL,
+  UNIT_LAYERS,
+  LOAD_PRESETS,
+  DEFAULT_PRESET,
+  PATH_LOOP_SEC,
+  RENDER_WIDTH,
+  RENDER_HEIGHT
+} from './config.js?v=3.0.0';
+import {
+  GBUFFER_VERT,
+  GBUFFER_FRAG,
   FOLIAGE_VERT,
   FOLIAGE_FRAG,
   CSM_DEPTH_VERT,
   CSM_DEPTH_FRAG,
-  PREPASS_VERT,
-  SKY_VERT,
-  SKY_FRAG
-} from './shaders.js';
+  PREPASS_VERT
+} from './shaders.js?v=3.0.0';
 
-// Architecture instances (index ranges below are tuned for exactly this count)
-const TOTAL_INSTANCES = 2400;
-const MAX_LIGHTS = 32; // must match uPointPos[32] / uPointColor[32] in PBR_FRAG
-if (TOTAL_INSTANCES % MAX_POOLS !== 0) {
-  throw new Error('TOTAL_INSTANCES must be divisible by MAX_POOLS');
-}
+const FLOOR_COUNT = 529; // 23 x 23 courtyard grid
+const PILLAR_COUNT = 1031; // 5 colonnade rings
+const BEAM_COUNT = 480;
+const WALL_COUNT = 520;
+const TOTAL_INSTANCES = FLOOR_COUNT + PILLAR_COUNT + BEAM_COUNT + WALL_COUNT; // 2560
+const SECTOR_STRIDE = 37; // coprime with SECTORS -> balanced, spatially spread assignment
+const FOLIAGE_COUNT = 3200;
+const MAX_LIGHTS = 32; // must match uPointPos[32] / uPointColor[32] in LIGHTING_FRAG
+const TEX_UNIFORMS = ['uTexA', 'uTexB', 'uTexC', 'uTexD'];
 
-// Deterministic per-pool albedo tint (pools hold only height/detail in R8)
-function poolTint(poolIdx, out) {
-  const h = (poolIdx * 0.61803398875) % 1;
-  const warm = [0.62, 0.52, 0.42];
-  const cool = [0.38, 0.44, 0.50];
+// Corridor between colonnade ring 1 (r 15.3) and ring 2 (r 22.1)
+const PATH_RADIUS = 18.7;
+const RING_RADII = [8.5, 15.3, 22.1, 28.9, 35.7];
+const LIGHT_RADII = [11.9, 18.7, 25.5, 32.3]; // corridor centre lines
+
+if (TOTAL_INSTANCES % SECTORS !== 0) throw new Error('TOTAL_INSTANCES must be divisible by SECTORS');
+if (TEX_UNIFORMS.length !== TEX_PER_MATERIAL) throw new Error('TEX_UNIFORMS must match TEX_PER_MATERIAL');
+
+function unitTint(unitIdx, out) {
+  const h = (unitIdx * 0.61803398875) % 1;
   const k = 0.5 + 0.5 * Math.sin(h * Math.PI * 2);
-  return out.set(
-    warm[0] * k + cool[0] * (1 - k),
-    warm[1] * k + cool[1] * (1 - k),
-    warm[2] * k + cool[2] * (1 - k)
-  );
+  return out.set(0.62 * k + 0.38 * (1 - k), 0.52 * k + 0.44 * (1 - k), 0.42 * k + 0.50 * (1 - k));
 }
 
-// Deterministic PRNG (Mulberry32) so both laptops build the exact same world
 function createRng(seed) {
   let s = seed >>> 0;
   return () => {
@@ -57,29 +69,20 @@ function createRng(seed) {
   };
 }
 
-/**
- * Builds a single high-detail architectural block geometry (fluted beveled monolith)
- * 528 triangles per instance -> 2,400 instances ≈ 1.27M triangles per pass (v2.0 had
- * 1,152 -> 2.76M x 5 passes ≈ 14M tris/frame: geometry-bound, unlike real games).
- */
+/** Fluted, banded column: 24 radial x 10 height segments (528 triangles). */
 function createDetailedPillarGeometry() {
-  // Cylinder with 24 radial segments (12 flutes) & 10 height segments + capital/base bands
   const geo = new THREE.CylinderGeometry(0.88, 1.05, 4.2, 24, 10, false);
   const pos = geo.attributes.position;
   const uv = geo.attributes.uv;
-
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
     const ang = Math.atan2(z, x);
     const r = Math.hypot(x, z);
-
-    // Fluting ridges + stepped cornice bands near top & bottom
-    const ny = y / 2.1; // [-1, 1]
+    const ny = y / 2.1;
     const flute = 1.0 + 0.055 * Math.cos(ang * 12.0) * (1.0 - Math.min(1.0, Math.pow(Math.abs(ny), 6.0)));
     const band = Math.abs(ny) > 0.84 ? 1.16 : (Math.abs(ny) > 0.72 && Math.abs(ny) < 0.78 ? 1.08 : 1.0);
-
     if (r > 0.01) {
       pos.setX(i, x * flute * band);
       pos.setZ(i, z * flute * band);
@@ -90,20 +93,13 @@ function createDetailedPillarGeometry() {
   return geo;
 }
 
-/**
- * Low-poly shadow proxy (shadow LOD as in games): 8-sided, 32 triangles, slightly INSIDE
- * the visible pillar (vertex radius <= the flute minimum, 0.1 shorter) so lit surfaces
- * never self-shadow against the proxy.
- */
+/** Low-poly shadow proxy (8 sides, 32 triangles), slightly inside the visible column. */
 function createShadowProxyGeometry() {
   return new THREE.CylinderGeometry(0.8, 0.95, 4.1, 8, 1, false);
 }
 
-/**
- * Builds a crossed double-card foliage tuft geometry for heavy alpha-cutout overdraw
- */
+/** 3 crossed 2x2-segment cards (24 triangles) for alpha-cutout overdraw. */
 function createFoliageTuftGeometry() {
-  // 3 intersecting 2x2-segment planes at 60 degrees = 24 triangles per tuft
   const planes = [];
   for (let k = 0; k < 3; k++) {
     const p = new THREE.PlaneGeometry(2.4, 2.4, 2, 2);
@@ -121,38 +117,28 @@ function mergeSimpleGeometries(geoms) {
     totalVerts += g.attributes.position.count;
     totalIndices += g.index ? g.index.count : g.attributes.position.count;
   }
-
   const positions = new Float32Array(totalVerts * 3);
   const normals = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
   const indices = new Uint32Array(totalIndices);
-
   let vOffset = 0;
   let iOffset = 0;
   for (const g of geoms) {
-    const p = g.attributes.position.array;
-    const n = g.attributes.normal.array;
-    const u = g.attributes.uv.array;
-    positions.set(p, vOffset * 3);
-    normals.set(n, vOffset * 3);
-    uvs.set(u, vOffset * 2);
-
+    positions.set(g.attributes.position.array, vOffset * 3);
+    normals.set(g.attributes.normal.array, vOffset * 3);
+    uvs.set(g.attributes.uv.array, vOffset * 2);
+    const count = g.attributes.position.count;
     if (g.index) {
       const idx = g.index.array;
-      for (let i = 0; i < idx.length; i++) {
-        indices[iOffset + i] = idx[i] + vOffset;
-      }
+      for (let i = 0; i < idx.length; i++) indices[iOffset + i] = idx[i] + vOffset;
       iOffset += idx.length;
     } else {
-      for (let i = 0; i < g.attributes.position.count; i++) {
-        indices[iOffset + i] = vOffset + i;
-      }
-      iOffset += g.attributes.position.count;
+      for (let i = 0; i < count; i++) indices[iOffset + i] = vOffset + i;
+      iOffset += count;
     }
-    vOffset += g.attributes.position.count;
+    vOffset += count;
     g.dispose();
   }
-
   const merged = new THREE.BufferGeometry();
   merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
@@ -163,80 +149,58 @@ function mergeSimpleGeometries(geoms) {
 
 export class BenchmarkScene {
   constructor() {
-    this.scene = new THREE.Scene();
-    this.shadowScene = new THREE.Scene(); // Mirrors geometry with lightweight depth material
-    this.prepassScene = new THREE.Scene(); // Camera depth pre-pass mirror (shares buffers)
-    this.camera = new THREE.PerspectiveCamera(56, 1920 / 1080, 0.4, 260);
+    this.scene = new THREE.Scene(); // G-buffer pass
+    this.shadowScene = new THREE.Scene(); // CSM depth (shadow proxies)
+    this.prepassScene = new THREE.Scene(); // camera depth pre-pass
+    this.camera = new THREE.PerspectiveCamera(56, RENDER_WIDTH / RENDER_HEIGHT, 0.4, 260);
 
-    // Sun & dynamic point lights
     this.sunDir = new THREE.Vector3(0.58, 0.68, 0.45).normalize();
     this.sunColor = new THREE.Vector3(3.15, 2.75, 2.25);
 
     this.pointPositions = [];
     this.pointColors = [];
     const palette = [
-      new THREE.Vector3(12.0, 5.2, 1.8),
-      new THREE.Vector3(2.4, 7.8, 13.5),
-      new THREE.Vector3(13.0, 4.0, 2.2),
-      new THREE.Vector3(2.8, 9.5, 11.0),
-      new THREE.Vector3(11.5, 6.4, 2.5),
-      new THREE.Vector3(3.5, 6.2, 13.0),
-      new THREE.Vector3(12.5, 5.0, 3.0),
-      new THREE.Vector3(4.0, 10.5, 9.5)
+      [12.0, 5.2, 1.8], [2.4, 7.8, 13.5], [13.0, 4.0, 2.2], [2.8, 9.5, 11.0],
+      [11.5, 6.4, 2.5], [3.5, 6.2, 13.0], [12.5, 5.0, 3.0], [4.0, 10.5, 9.5]
     ];
-    // 32 light slots (shader loops over uLightCount of them); dimmer than the old 8 so the
-    // scene brightness stays similar with 24-32 active lights
     for (let i = 0; i < MAX_LIGHTS; i++) {
+      const c = palette[i % palette.length];
       this.pointPositions.push(new THREE.Vector3());
-      this.pointColors.push(palette[i % palette.length].clone().multiplyScalar(0.4));
+      this.pointColors.push(new THREE.Vector3(c[0], c[1], c[2]).multiplyScalar(0.32));
     }
 
-    // Shared shadow uniforms updated by render pipeline every frame
+    const preset = LOAD_PRESETS[DEFAULT_PRESET];
+    // Uniform objects shared by reference between materials and the render pipeline
     this.sharedUniforms = {
-      uShadowMap0: { value: null },
-      uShadowMap1: { value: null },
-      uShadowMap2: { value: null },
-      uLightMatrix0: { value: new THREE.Matrix4() },
-      uLightMatrix1: { value: new THREE.Matrix4() },
-      uLightMatrix2: { value: new THREE.Matrix4() },
-      uCsmSplits: { value: new THREE.Vector3(CSM_SPLITS[0], CSM_SPLITS[1], CSM_SPLITS[2]) },
       uSunDir: { value: this.sunDir },
       uSunColor: { value: this.sunColor },
       uPointPos: { value: this.pointPositions },
       uPointColor: { value: this.pointColors },
-      uLightCount: { value: LOAD_PRESETS.ultra.lights },
-      uLodBias: { value: 0.0 },
-      uPoolLayers: { value: POOL_LAYERS },
+      uLightCount: { value: Math.min(MAX_LIGHTS, preset.lights) },
+      uLodBias: { value: -0.5 },
+      uUnitLayers: { value: UNIT_LAYERS },
       uTime: { value: 0.0 },
-      uPomSteps: { value: LOAD_PRESETS.ultra.pomSteps }
+      uPrevTime: { value: 0.0 },
+      uPomSteps: { value: preset.pomSteps },
+      uPrevViewProj: { value: new THREE.Matrix4() }
     };
-
     this.csmUniforms = {
-      uLightSpaceMatrix: { value: new THREE.Matrix4() },
-      uTime: { value: 0.0 },
-      uIsFoliage: { value: 0.0 }
+      uLightSpaceMatrix: { value: new THREE.Matrix4() }
     };
 
-    this.sectorMeshes = [];
     this.sectorMaterials = [];
-    this.shadowMeshes = [];
-    this.prepassMeshes = [];
-    this._boundTotal = -1;
-    this.foliageMesh = null;
+    this.sectorMeshes = [];
     this.foliageMaterial = null;
-    this.foliageShadowMesh = null;
-    this.skyMesh = null;
     this.totalTriangles = 0;
+    this._lastTime = 0;
+    this._hasTime = false;
 
-    // Pre-allocated helpers for zero-GC update()
     this._camPos = new THREE.Vector3();
     this._camLook = new THREE.Vector3();
 
-    this._buildSky();
-    this._buildAmphitheater();
+    this._buildArchitecture();
     this._buildFoliage();
-    this._buildCameraSpline();
-    this.update(0, 0);
+    this.update(0);
   }
 
   _makePrepassMaterial(isFoliage) {
@@ -250,89 +214,69 @@ export class BenchmarkScene {
       },
       side: isFoliage ? THREE.DoubleSide : THREE.FrontSide,
       colorWrite: false,
-      // Pre-pass depth sits slightly behind the main pass -> main pass passes LessEqual
-      // even with different float rounding, occluded surfaces are still rejected.
+      // Pre-pass depth sits slightly behind the G-buffer pass -> LessEqual passes exactly
+      // the visible surface even with different float rounding (each pixel shaded once).
       polygonOffset: true,
       polygonOffsetFactor: 1,
       polygonOffsetUnits: 1
     });
   }
 
-  _buildSky() {
-    const geo = new THREE.BoxGeometry(2, 2, 2);
-    const mat = new THREE.ShaderMaterial({
+  _makeCsmMaterial(isFoliage) {
+    return new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
-      vertexShader: SKY_VERT,
-      fragmentShader: SKY_FRAG,
+      vertexShader: CSM_DEPTH_VERT,
+      fragmentShader: CSM_DEPTH_FRAG,
       uniforms: {
-        uSunDir: this.sharedUniforms.uSunDir,
-        uSunColor: this.sharedUniforms.uSunColor
+        uLightSpaceMatrix: this.csmUniforms.uLightSpaceMatrix,
+        uTime: this.sharedUniforms.uTime,
+        uIsFoliage: { value: isFoliage ? 1.0 : 0.0 }
       },
-      side: THREE.BackSide,
-      depthWrite: false,
-      depthTest: true,
-      depthFunc: THREE.LessEqualDepth
+      side: isFoliage ? THREE.DoubleSide : THREE.FrontSide,
+      colorWrite: false // depth-only, as in games
     });
-    this.skyMesh = new THREE.Mesh(geo, mat);
-    this.skyMesh.frustumCulled = false;
-    this.skyMesh.renderOrder = 999;
-    this.scene.add(this.skyMesh);
   }
 
-  _buildAmphitheater() {
+  _buildArchitecture() {
     const rng = createRng(20261218);
     const baseGeo = createDetailedPillarGeometry();
-    this.shadowProxyGeo = createShadowProxyGeometry(); // shared by all 40 shadow meshes
-    const trisPerInstance = baseGeo.index
-      ? baseGeo.index.count / 3
-      : baseGeo.attributes.position.count / 3;
+    this.shadowProxyGeo = createShadowProxyGeometry();
+    const trisPerInstance = baseGeo.index.count / 3;
 
-    // 2,400 architectural transforms evenly across MAX_POOLS interleaved sectors (60 per sector)
-    // Concentric amphitheater tiers + paved courtyard tiles + overhead lintels (~1.27M tris)
-    const totalInstances = TOTAL_INSTANCES;
-
-    const matricesBySector = Array.from({ length: MAX_POOLS }, () => []);
-    const layersBySector = Array.from({ length: MAX_POOLS }, () => []);
-    const metalsBySector = Array.from({ length: MAX_POOLS }, () => []);
-
+    const matrices = Array.from({ length: SECTORS }, () => []);
+    const layers = Array.from({ length: SECTORS }, () => []);
+    const metals = Array.from({ length: SECTORS }, () => []);
     const dummy = new THREE.Object3D();
+    const perRing = PILLAR_COUNT / RING_RADII.length;
 
-    for (let idx = 0; idx < totalInstances; idx++) {
-      // Interleave spatially so EVERY ring contains instances of ALL sectors
-      const sector = idx % MAX_POOLS;
-      const localSlot = Math.floor(idx / MAX_POOLS);
-      const layerIdx = localSlot % POOL_LAYERS;
+    for (let idx = 0; idx < TOTAL_INSTANCES; idx++) {
+      const sector = (idx * SECTOR_STRIDE) % SECTORS;
+      let metal;
 
-      let metal = 0.08;
-
-      if (idx < 529) {
-        // Inner courtyard floor slabs & low pedestals (23x23 grid -> foreground Mip 0 guarantee!)
+      if (idx < FLOOR_COUNT) {
         const gridN = 23;
         const gx = (idx % gridN) - gridN * 0.5 + 0.5;
         const gz = Math.floor(idx / gridN) - gridN * 0.5 + 0.5;
         dummy.position.set(gx * 3.8 + (rng() - 0.5) * 0.14, -2.0 + (rng() - 0.5) * 0.25, gz * 3.8 + (rng() - 0.5) * 0.14);
         dummy.rotation.set(0, Math.floor(rng() * 4) * (Math.PI * 0.5), 0);
-        dummy.scale.set(2.15, 0.35 + rng() * 0.20, 2.15);
+        dummy.scale.set(2.15, 0.35 + rng() * 0.2, 2.15);
         metal = rng() < 0.32 ? 0.76 : 0.10;
-      } else if (idx < 1380) {
-        // Tiered colonnade pillars & inner sanctuary monoliths (rings radius 8m..38m)
-        const k = idx - 529;
-        const ring = k % 5;
-        const angle = (k / 851) * Math.PI * 2.0 * 4.0 + ring * 0.37;
-        const radius = 8.5 + ring * 6.8 + (rng() - 0.5) * 2.0;
+      } else if (idx < FLOOR_COUNT + PILLAR_COUNT) {
+        // Colonnade rings: consecutive instances per ring (every ring holds all sectors)
+        const k = idx - FLOOR_COUNT;
+        const ring = Math.min(RING_RADII.length - 1, Math.floor(k / perRing));
+        const kr = k - ring * perRing;
+        const angle = (kr / perRing) * Math.PI * 2.0 + ring * 0.37;
+        const radius = RING_RADII[ring] + (rng() - 0.5) * 1.0;
         const heightScale = 1.4 + ring * 0.65 + rng() * 1.15;
-        dummy.position.set(
-          Math.cos(angle) * radius,
-          heightScale * 2.0 - 1.8 + ring * 0.75,
-          Math.sin(angle) * radius
-        );
+        dummy.position.set(Math.cos(angle) * radius, heightScale * 2.0 - 1.8 + ring * 0.75, Math.sin(angle) * radius);
         dummy.rotation.set((rng() - 0.5) * 0.04, -angle, (rng() - 0.5) * 0.04);
         dummy.scale.set(0.85 + rng() * 0.55, heightScale, 0.85 + rng() * 0.55);
         metal = rng() < 0.42 ? 0.84 : 0.12;
-      } else if (idx < 1860) {
-        // Horizontal arches, fallen megaliths & overhead beams (strong cast shadows!)
-        const k = idx - 1380;
-        const angle = (k / 480) * Math.PI * 2.0 * 3.0;
+      } else if (idx < FLOOR_COUNT + PILLAR_COUNT + BEAM_COUNT) {
+        // Overhead beams / arches (lowest underside ~3.5 m, above the camera)
+        const k = idx - FLOOR_COUNT - PILLAR_COUNT;
+        const angle = (k / BEAM_COUNT) * Math.PI * 2.0 * 3.0;
         const radius = 11.0 + (k % 5) * 6.4;
         const elev = 4.2 + (k % 4) * 3.1;
         dummy.position.set(Math.cos(angle) * radius, elev, Math.sin(angle) * radius);
@@ -340,104 +284,81 @@ export class BenchmarkScene {
         dummy.scale.set(0.62, 1.9 + rng() * 1.1, 0.62);
         metal = rng() < 0.48 ? 0.86 : 0.15;
       } else {
-        // Outer amphitheater citadel walls & giant spires (radius 38m..68m)
-        const k = idx - 1860;
-        const angle = (k / 540) * Math.PI * 2.0 * 2.0;
+        // Outer citadel walls & spires (radius 38..62 m)
+        const k = idx - FLOOR_COUNT - PILLAR_COUNT - BEAM_COUNT;
+        const angle = (k / WALL_COUNT) * Math.PI * 2.0 * 2.0;
         const radius = 38.0 + (k % 3) * 10.5 + (rng() - 0.5) * 3.0;
         const heightScale = 3.2 + (k % 3) * 1.6 + rng() * 2.0;
-        dummy.position.set(
-          Math.cos(angle) * radius,
-          heightScale * 1.9 - 1.5,
-          Math.sin(angle) * radius
-        );
+        dummy.position.set(Math.cos(angle) * radius, heightScale * 1.9 - 1.5, Math.sin(angle) * radius);
         dummy.rotation.set(0, -angle, 0);
         dummy.scale.set(1.6 + rng() * 0.9, heightScale, 1.6 + rng() * 0.9);
         metal = rng() < 0.38 ? 0.78 : 0.14;
       }
 
       dummy.updateMatrix();
-      matricesBySector[sector].push(dummy.matrix.clone());
-      layersBySector[sector].push(layerIdx);
-      metalsBySector[sector].push(metal);
+      layers[sector].push(matrices[sector].length % UNIT_LAYERS);
+      matrices[sector].push(dummy.matrix.clone());
+      metals[sector].push(metal);
     }
 
-    // Shared CSM depth material for opaque architecture
-    this.csmArchMaterial = new THREE.ShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: CSM_DEPTH_VERT,
-      fragmentShader: CSM_DEPTH_FRAG,
-      uniforms: {
-        uLightSpaceMatrix: this.csmUniforms.uLightSpaceMatrix,
-        uTime: this.csmUniforms.uTime,
-        uIsFoliage: { value: 0.0 }
-      },
-      colorWrite: false // shadow maps are depth-only in games; skip 3x 2048² RGBA8 writes
-    });
+    this.csmArchMaterial = this._makeCsmMaterial(false);
     this.prepassArchMaterial = this._makePrepassMaterial(false);
+    const su = this.sharedUniforms;
 
-    for (let s = 0; s < MAX_POOLS; s++) {
+    for (let s = 0; s < SECTORS; s++) {
       const geo = baseGeo.clone();
-      const count = matricesBySector[s].length;
-
-      geo.setAttribute(
-        'aLayerIndex',
-        new THREE.InstancedBufferAttribute(new Float32Array(layersBySector[s]), 1)
-      );
-      geo.setAttribute(
-        'aMetalness',
-        new THREE.InstancedBufferAttribute(new Float32Array(metalsBySector[s]), 1)
-      );
+      const count = matrices[s].length;
+      geo.setAttribute('aLayerIndex', new THREE.InstancedBufferAttribute(new Float32Array(layers[s]), 1));
+      geo.setAttribute('aMetalness', new THREE.InstancedBufferAttribute(new Float32Array(metals[s]), 1));
 
       const mat = new THREE.ShaderMaterial({
         glslVersion: THREE.GLSL3,
-        vertexShader: PBR_VERT,
-        fragmentShader: PBR_FRAG,
+        vertexShader: GBUFFER_VERT,
+        fragmentShader: GBUFFER_FRAG,
         uniforms: {
-          ...this.sharedUniforms,
-          uTexArray: { value: null },
-          uUvScale: { value: 3.4 },
+          uLodBias: su.uLodBias,
+          uTime: su.uTime,
+          uPomSteps: su.uPomSteps,
+          uUnitLayers: su.uUnitLayers,
+          uPrevViewProj: su.uPrevViewProj,
+          uTexA: { value: null },
+          uTexB: { value: null },
+          uTexC: { value: null },
+          uTexD: { value: null },
+          uUvScale: { value: 1.0 }, // geometry UV x2 -> ~2 tiles per column = ~700 texels/m
           uPoolTint: { value: new THREE.Vector3(0.5, 0.5, 0.5) }
         }
       });
 
       const mesh = new THREE.InstancedMesh(geo, mat, count);
-      mesh.frustumCulled = false; // Spans whole amphitheater; always visible
-      for (let i = 0; i < count; i++) {
-        mesh.setMatrixAt(i, matricesBySector[s][i]);
-      }
+      mesh.frustumCulled = false;
+      for (let i = 0; i < count; i++) mesh.setMatrixAt(i, matrices[s][i]);
       mesh.instanceMatrix.needsUpdate = true;
-
       this.scene.add(mesh);
       this.sectorMeshes.push(mesh);
       this.sectorMaterials.push(mat);
 
-      // Shadow-pass mirror mesh sharing the exact same instanceMatrix buffer
-      // Shadow LOD: low-poly proxy, same instance transforms
       const smesh = new THREE.InstancedMesh(this.shadowProxyGeo, this.csmArchMaterial, count);
       smesh.instanceMatrix = mesh.instanceMatrix;
       smesh.frustumCulled = false;
       this.shadowScene.add(smesh);
-      this.shadowMeshes.push(smesh);
 
       const pmesh = new THREE.InstancedMesh(geo, this.prepassArchMaterial, count);
       pmesh.instanceMatrix = mesh.instanceMatrix;
       pmesh.frustumCulled = false;
       this.prepassScene.add(pmesh);
-      this.prepassMeshes.push(pmesh);
 
-      this.totalTriangles += Math.round(trisPerInstance * count);
+      this.totalTriangles += trisPerInstance * count;
     }
-
     baseGeo.dispose();
   }
 
   _buildFoliage() {
     const rng = createRng(99117733);
     const geo = createFoliageTuftGeometry();
-    const count = 3200;
-
-    const layers = new Float32Array(count);
+    const layers = new Float32Array(FOLIAGE_COUNT);
     const dummy = new THREE.Object3D();
+    const su = this.sharedUniforms;
 
     this.foliageMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -445,119 +366,71 @@ export class BenchmarkScene {
       fragmentShader: FOLIAGE_FRAG,
       uniforms: {
         uTexArray: { value: null },
-        uTime: this.sharedUniforms.uTime,
-        uSunDir: this.sharedUniforms.uSunDir,
-        uSunColor: this.sharedUniforms.uSunColor
+        uTime: su.uTime,
+        uPrevTime: su.uPrevTime,
+        uPrevViewProj: su.uPrevViewProj
       },
       side: THREE.DoubleSide
     });
-
-    this.csmFoliageMaterial = new THREE.ShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: CSM_DEPTH_VERT,
-      fragmentShader: CSM_DEPTH_FRAG,
-      uniforms: {
-        uLightSpaceMatrix: this.csmUniforms.uLightSpaceMatrix,
-        uTime: this.csmUniforms.uTime,
-        uIsFoliage: { value: 1.0 }
-      },
-      side: THREE.DoubleSide,
-      colorWrite: false
-    });
+    this.csmFoliageMaterial = this._makeCsmMaterial(true);
     this.prepassFoliageMaterial = this._makePrepassMaterial(true);
 
-    const mesh = new THREE.InstancedMesh(geo, this.foliageMaterial, count);
+    const mesh = new THREE.InstancedMesh(geo, this.foliageMaterial, FOLIAGE_COUNT);
     mesh.frustumCulled = false;
-
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < FOLIAGE_COUNT; i++) {
       const angle = rng() * Math.PI * 2.0;
       const radius = 5.0 + Math.sqrt(rng()) * 36.0;
-      const y = -1.7 + (radius > 22 ? (radius - 22) * 0.14 : 0) + rng() * 2.8;
+      // Smaller tufts standing on the floor along the walking path (grass, not a wall of
+      // leaves in front of the camera); rng() call order is kept identical on every path.
+      const nearPath = Math.abs(radius - PATH_RADIUS) < 1.6;
+      const yRnd = rng();
+      const y = nearPath ? -1.0 : -1.7 + (radius > 22 ? (radius - 22) * 0.14 : 0) + yRnd * 2.8;
       dummy.position.set(Math.cos(angle) * radius, y, Math.sin(angle) * radius);
       dummy.rotation.set((rng() - 0.5) * 0.35, rng() * Math.PI * 2.0, (rng() - 0.5) * 0.35);
-      const sc = 0.7 + rng() * 1.45;
+      const sc = (0.7 + rng() * 1.45) * (nearPath ? 0.45 : 1.0);
       dummy.scale.set(sc, sc * (0.85 + rng() * 0.5), sc);
       dummy.updateMatrix();
       mesh.setMatrixAt(i, dummy.matrix);
-      layers[i] = i % POOL_LAYERS;
+      layers[i] = i % UNIT_LAYERS;
     }
-
     geo.setAttribute('aLayerIndex', new THREE.InstancedBufferAttribute(layers, 1));
     mesh.instanceMatrix.needsUpdate = true;
     this.scene.add(mesh);
     this.foliageMesh = mesh;
 
-    const smesh = new THREE.InstancedMesh(geo, this.csmFoliageMaterial, count);
+    const smesh = new THREE.InstancedMesh(geo, this.csmFoliageMaterial, FOLIAGE_COUNT);
     smesh.instanceMatrix = mesh.instanceMatrix;
     smesh.frustumCulled = false;
     this.shadowScene.add(smesh);
-    this.foliageShadowMesh = smesh;
 
-    const pmesh = new THREE.InstancedMesh(geo, this.prepassFoliageMaterial, count);
+    const pmesh = new THREE.InstancedMesh(geo, this.prepassFoliageMaterial, FOLIAGE_COUNT);
     pmesh.instanceMatrix = mesh.instanceMatrix;
     pmesh.frustumCulled = false;
     this.prepassScene.add(pmesh);
-    this.foliagePrepassMesh = pmesh;
 
-    const tris = geo.index ? geo.index.count / 3 : geo.attributes.position.count / 3;
-    this.totalTriangles += Math.round(tris * count);
+    this.totalTriangles += (geo.index.count / 3) * FOLIAGE_COUNT;
   }
 
-  _buildCameraSpline() {
-    // Sweeping panoramic orbit looking inward across all 13 interleaved sectors
-    const pts = [];
-    const steps = 16;
-    for (let i = 0; i < steps; i++) {
-      const a = (i / steps) * Math.PI * 2.0;
-      const r = 21.5 + Math.sin(a * 2.0) * 6.5;
-      const y = 6.2 + Math.cos(a * 3.0) * 3.2;
-      pts.push(new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r));
-    }
-    this.camCurve = new THREE.CatmullRomCurve3(pts, true, 'catmullrom', 0.5);
-
-    const lookPts = [];
-    for (let i = 0; i < steps; i++) {
-      const a = (i / steps) * Math.PI * 2.0 + 0.55;
-      const r = 4.5 + Math.cos(a * 2.0) * 2.5;
-      const y = 3.2 + Math.sin(a * 2.0) * 1.6;
-      lookPts.push(new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r));
-    }
-    this.lookCurve = new THREE.CatmullRomCurve3(lookPts, true, 'catmullrom', 0.5);
-  }
-
-  /**
-   * Binds the hot working set: `hotPools` consecutive pools (mod `totalPools`) starting at
-   * `rotation`. Sectors wrap modulo hotPools, so geometry/shading stay identical while the
-   * per-frame VRAM working set and the cold (not referenced) remainder change.
-   * Returns true when the binding actually changed. No allocations if unchanged.
-   */
-  bindVramPools(poolManager, totalPools, hotPools, rotation = 0) {
-    const total = Math.max(1, Math.min(totalPools, poolManager.allocatedCount));
-    const hot = Math.max(1, Math.min(hotPools, total));
-    const start = ((rotation % total) + total) % total;
-    if (this._boundTotal === total && this._boundHot === hot && this._boundStart === start &&
-        this._boundGen === poolManager.generation) {
-      return false;
-    }
-    this._boundTotal = total;
-    this._boundHot = hot;
-    this._boundStart = start;
-    this._boundGen = poolManager.generation;
+  /** Points every material texture slot at its streamed unit (256 cheap assignments). */
+  applySlots(pool, streamer) {
+    const slots = streamer.slotUnit;
     for (let s = 0; s < this.sectorMaterials.length; s++) {
-      const poolIdx = (start + (s % hot)) % total;
       const u = this.sectorMaterials[s].uniforms;
-      u.uTexArray.value = poolManager.getTexture(poolIdx);
-      poolTint(poolIdx, u.uPoolTint.value);
+      const base = s * TEX_PER_MATERIAL;
+      for (let c = 0; c < TEX_PER_MATERIAL; c++) {
+        u[TEX_UNIFORMS[c]].value = pool.getTexture(slots[base + c]);
+      }
+      unitTint(slots[base], u.uPoolTint.value);
     }
-    if (this.foliageMaterial) {
-      this.foliageMaterial.uniforms.uTexArray.value = poolManager.getTexture((start + hot - 1) % total);
-    }
-    return true;
+    this.foliageMaterial.uniforms.uTexArray.value = pool.getTexture(slots[1]);
   }
 
-  /** Forget the cached binding (pools were re-created / disposed). */
-  invalidateBinding() {
-    this._boundTotal = -1;
+  /** Releases texture references (units disposed). */
+  clearSlots() {
+    for (const m of this.sectorMaterials) {
+      for (const name of TEX_UNIFORMS) m.uniforms[name].value = null;
+    }
+    this.foliageMaterial.uniforms.uTexArray.value = null;
   }
 
   setLoadPreset(preset) {
@@ -565,46 +438,52 @@ export class BenchmarkScene {
     this.sharedUniforms.uLightCount.value = Math.min(MAX_LIGHTS, preset.lights);
   }
 
-  /**
-   * Deterministic per-frame scene update (zero heap allocations).
-   * `animTimeSec` is derived from the camera path position, so the same path position
-   * renders the same frame (lights, foliage sway) in every phase and on every laptop.
-   */
-  update(pathProgress, animTimeSec) {
-    const u = ((pathProgress % 1) + 1) % 1;
-    this.camCurve.getPointAt(u, this._camPos);
-    this.lookCurve.getPointAt(u, this._camLook);
+  /** Next frame has no motion history (phase start / camera jump). */
+  resetMotion() {
+    this._hasTime = false;
+  }
 
+  /**
+   * Deterministic per-frame update (zero heap allocations). `pathTimeSec` = seconds since the
+   * camera started moving in this phase; the same value renders the same frame everywhere.
+   */
+  update(pathTimeSec) {
+    const t = pathTimeSec;
+    const a = ((t / PATH_LOOP_SEC) % 1) * Math.PI * 2.0;
+    const r = PATH_RADIUS + 0.25 * Math.sin(a * 7.0);
+    const y = 1.2 + 0.35 * Math.sin(a * 5.0);
+    this._camPos.set(Math.cos(a) * r, y, Math.sin(a) * r);
+    const la = a + 0.22; // ~4 m ahead along the corridor
+    const lr = PATH_RADIUS + 1.1 * Math.sin(a * 3.0);
+    this._camLook.set(Math.cos(la) * lr, y - 0.3 + 0.7 * Math.sin(a * 4.0), Math.sin(la) * lr);
     this.camera.position.copy(this._camPos);
     this.camera.lookAt(this._camLook);
     this.camera.updateMatrixWorld();
 
-    const globalTimeSec = animTimeSec;
-    this.sharedUniforms.uTime.value = globalTimeSec;
-    this.csmUniforms.uTime.value = globalTimeSec;
+    const su = this.sharedUniforms;
+    su.uPrevTime.value = this._hasTime ? this._lastTime : t;
+    su.uTime.value = t;
+    this._lastTime = t;
+    this._hasTime = true;
 
-    // Deterministic orbiting dynamic point lights
+    // Deterministic point lights along the corridor centre lines (torches / beacons)
     for (let i = 0; i < MAX_LIGHTS; i++) {
-      const ang = globalTimeSec * (0.28 + (i % 3) * 0.09) + (i * Math.PI * 2.0) / MAX_LIGHTS;
-      const rad = 8.5 + (i % 4) * 6.0;
-      const y = 3.2 + Math.sin(globalTimeSec * 0.9 + i * 1.3) * 2.2;
-      this.pointPositions[i].set(Math.cos(ang) * rad, y, Math.sin(ang) * rad);
+      const ang = t * (0.05 + (i % 3) * 0.02) * (i % 2 ? 1 : -1) + (i * Math.PI * 2.0) / MAX_LIGHTS;
+      const rad = LIGHT_RADII[i % LIGHT_RADII.length];
+      const ly = 1.9 + Math.sin(t * 0.9 + i * 1.3) * 1.1;
+      this.pointPositions[i].set(Math.cos(ang) * rad, ly, Math.sin(ang) * rad);
     }
   }
 
   destroy() {
     for (const m of this.sectorMeshes) m.geometry.dispose();
-    if (this.shadowProxyGeo) this.shadowProxyGeo.dispose();
+    this.shadowProxyGeo.dispose();
     for (const mat of this.sectorMaterials) mat.dispose();
-    if (this.foliageMesh) this.foliageMesh.geometry.dispose();
-    if (this.foliageMaterial) this.foliageMaterial.dispose();
-    if (this.csmArchMaterial) this.csmArchMaterial.dispose();
-    if (this.csmFoliageMaterial) this.csmFoliageMaterial.dispose();
-    if (this.prepassArchMaterial) this.prepassArchMaterial.dispose();
-    if (this.prepassFoliageMaterial) this.prepassFoliageMaterial.dispose();
-    if (this.skyMesh) {
-      this.skyMesh.geometry.dispose();
-      this.skyMesh.material.dispose();
-    }
+    this.foliageMesh.geometry.dispose();
+    this.foliageMaterial.dispose();
+    this.csmArchMaterial.dispose();
+    this.csmFoliageMaterial.dispose();
+    this.prepassArchMaterial.dispose();
+    this.prepassFoliageMaterial.dispose();
   }
 }

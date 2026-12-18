@@ -1,9 +1,11 @@
 /**
- * NovaBench 3D — Application State Machine & Benchmark Runner (v2)
+ * NovaBench 3D — Application State Machine & Benchmark Runner (v3)
  *
- * PREFLIGHT -> [GPU bake] -> Warmup -> P1 base -> P2 edge -> P3 game 5 GB -> (P4 game 6.5 GB)
- *           -> P5 repeat -> REPORT
- * Internal 1920x1080 rendering; handles visibilitychange & webglcontextlost safely.
+ * PREFLIGHT -> warm-up (+ frames-per-refresh calibration) -> base -> VRAM ladder steps
+ *           -> repeat of base -> REPORT
+ * Each display refresh renders K offscreen frames (each GPU-timed), then copies the last one
+ * to the canvas: the GPU always has queued work, so VSync never idles a power-limited card.
+ * Handles visibilitychange & webglcontextlost safely.
  */
 
 import * as THREE from 'three';
@@ -12,23 +14,29 @@ import {
   RENDER_HEIGHT,
   RUN_MODES,
   LOAD_PRESETS,
-  POOL_ROTATE_SEC,
+  DEFAULT_PRESET,
   CPU_LOAD_WORKERS,
   CPU_LOAD_BUSY_MS,
-  estimateBenchVramMB
-} from './config.js';
-import { runPreflight } from './preflight.js';
-import { VramPoolManager } from './vram-pool.js';
-import { BenchmarkScene } from './scene-builder.js';
-import { RenderPipeline } from './render-pipeline.js';
-import { GpuTimerRing, MetricsRecorder, PassProfiler } from './metrics.js';
-import { BenchUI } from './ui.js';
+  PROFILE_EVERY,
+  MAX_FRAMES_PER_RAF,
+  TARGET_GPU_BUSY,
+  COLD_RESERVE_UNITS,
+  STREAM_MB_PER_SEC,
+  UNIT_MB,
+  MATERIAL_SLOTS,
+  unitsForWorkingSetGB,
+  workingSetMB
+} from './config.js?v=3.0.0';
+import { runPreflight } from './preflight.js?v=3.0.0';
+import { VramPoolManager, TextureStreamer } from './vram-pool.js?v=3.0.0';
+import { BenchmarkScene } from './scene-builder.js?v=3.0.0';
+import { RenderPipeline } from './render-pipeline.js?v=3.0.0';
+import { GpuTimerRing, MetricsRecorder, PassProfiler } from './metrics.js?v=3.0.0';
+import { BenchUI } from './ui.js?v=3.0.0';
 
-// Animation seconds per full camera path: the same path position always renders the same
-// frame (lights, foliage) regardless of phase length -> P1 and P5 are directly comparable.
-const PATH_ANIM_SEC = 40;
-// Every Nth settled frame is profiled per pass instead of timed as a whole
-const PROFILE_EVERY = 16;
+const STREAM_INTERVAL_SEC = UNIT_MB / STREAM_MB_PER_SEC; // one 42.7 MB unit every ~0.33 s
+const CALIBRATE_FIRST_SEC = 2.5; // warm-up: first K estimate from the rolling GPU time
+const CALIBRATE_WINDOW_SEC = 1.25; // warm-up: then raise K while the GPU is < 95% busy
 
 /** Game-like CPU load: N busy worker threads (see cpu-load.worker.js). */
 class CpuLoad {
@@ -40,7 +48,7 @@ class CpuLoad {
     this.stop();
     for (let i = 0; i < count; i++) {
       try {
-        const w = new Worker(new URL('./cpu-load.worker.js', import.meta.url));
+        const w = new Worker(new URL('./cpu-load.worker.js?v=3.0.0', import.meta.url));
         w.postMessage({ cmd: 'start', busyMs: CPU_LOAD_BUSY_MS });
         this.workers.push(w);
       } catch {
@@ -51,7 +59,10 @@ class CpuLoad {
   }
 
   stop() {
-    for (const w of this.workers) w.terminate();
+    for (const w of this.workers) {
+      w.postMessage({ cmd: 'stop' });
+      w.terminate();
+    }
     this.workers.length = 0;
   }
 }
@@ -66,7 +77,7 @@ class NovaBenchApp {
 
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
-      antialias: false, // FXAA pass instead
+      antialias: false, // FXAA + TAA instead
       powerPreference: 'high-performance',
       alpha: false,
       depth: false,
@@ -76,6 +87,7 @@ class NovaBenchApp {
     this.renderer.autoClear = false;
     this.renderer.setPixelRatio(1);
     this.renderer.setSize(RENDER_WIDTH, RENDER_HEIGHT, false);
+    this.renderer.setClearColor(0x000000, 0); // cleared G-buffer = zero velocity / no foliage flag
 
     this.gl = this.renderer.getContext();
     this.gpuTimer = new GpuTimerRing(this.gl);
@@ -83,10 +95,14 @@ class NovaBenchApp {
     this.frameNo = 0;
     this.metrics = new MetricsRecorder();
     this.vramPool = new VramPoolManager(this.renderer);
+    this.streamer = new TextureStreamer(MATERIAL_SLOTS);
     this.benchScene = new BenchmarkScene();
     this.pipeline = new RenderPipeline(this.renderer, this.benchScene);
     this.cpuLoad = new CpuLoad();
-    this._onGpuSample = (ms, tag) => this.metrics.recordGpuSample(ms, tag);
+    this._onGpuSample = (ms, tag) => {
+      this.metrics.recordGpuSample(ms, tag);
+      if (this.activeRun) this.activeRun.calGpuMs += ms;
+    };
 
     this.isHidden = document.hidden;
     this.contextLost = false;
@@ -140,6 +156,11 @@ class NovaBenchApp {
     this.ui.showScreen('preflight');
   }
 
+  _releaseUnits() {
+    this.benchScene.clearSlots();
+    this.vramPool.disposeAll();
+  }
+
   async startBenchmark() {
     if (this.contextLost) {
       window.location.reload();
@@ -147,9 +168,8 @@ class NovaBenchApp {
     }
 
     const modeId = this.ui.getSelectedMode();
-    const presetId = this.ui.getSelectedPreset();
     const mode = RUN_MODES[modeId] || RUN_MODES.full;
-    const preset = LOAD_PRESETS[presetId] || LOAD_PRESETS.ultra;
+    const preset = LOAD_PRESETS[this.ui.getSelectedPreset()] || LOAD_PRESETS[DEFAULT_PRESET];
     const myToken = ++this.runToken;
 
     this.benchScene.setLoadPreset(preset);
@@ -157,39 +177,48 @@ class NovaBenchApp {
 
     this.state = 'RUNNING';
     this.ui.showScreen('running');
-    this.metrics.resetRun(this.preflight?.refreshHz || 60);
+    this.metrics.resetRun(this.gpuTimer.enabled);
     this.gpuTimer.reset();
     this.gpuTimer.resetCounters();
     this.profiler.reset();
-    this.vramPool.disposeAll();
-    this.benchScene.invalidateBinding();
+    this._releaseUnits();
 
     const threads = navigator.hardwareConcurrency || 4;
-    const cpuWanted = this.ui.getCpuLoadEnabled();
-    const cpuCount = cpuWanted ? Math.min(CPU_LOAD_WORKERS, Math.max(1, threads - 2)) : 0;
+    const cpuCount = this.ui.getCpuLoadEnabled() ? Math.min(CPU_LOAD_WORKERS, Math.max(1, threads - 2)) : 0;
+    const refreshHz = this.preflight?.refreshHz || 60;
 
     this.activeRun = {
       token: myToken,
       modeId,
       presetId: preset.id,
       mode,
+      refreshHz,
       phaseIdx: 0,
-      phaseElapsedSec: 0,
+      phaseTime: 0,
+      settled: false,
       completedPriorSec: 0,
-      totalRunSec: mode.phases.reduce((acc, p) => acc + p.durationSec, 0),
+      totalRunSec: mode.phases.reduce((acc, p) => acc + p.settleSec + p.measureSec, 0),
       lastFrameTs: 0,
       lastHudTs: 0,
       lastSparkTs: 0,
-      rotation: 0,
-      vramMB: 0,
-      hotVramMB: 0,
+      nextSwapSec: STREAM_INTERVAL_SEC,
+      workingMB: 0,
+      allocMB: 0,
       baking: false,
+      // Frames per display refresh: start with 2 (one frame never fills a 144 Hz refresh
+      // on a fast GPU), calibrated in the warm-up and then fixed for the whole run.
+      K: Math.min(MAX_FRAMES_PER_RAF, 2),
+      calStage: 0,
+      calNextSec: CALIBRATE_FIRST_SEC,
+      calGpuMs: 0,
+      calWallMs: 0,
+      rafWallSum: 0,
+      rafWallCount: 0,
       cpuWorkers: cpuCount > 0 ? this.cpuLoad.start(cpuCount) : 0
     };
 
     await this._enterPhase(0);
     if (this.state !== 'RUNNING' || this.runToken !== myToken) return;
-
     this.activeRun.lastFrameTs = performance.now();
     requestAnimationFrame((ts) => this._tick(ts, myToken));
   }
@@ -200,29 +229,31 @@ class NovaBenchApp {
 
     const phase = run.mode.phases[phaseIdx];
     run.phaseIdx = phaseIdx;
-    run.phaseElapsedSec = 0;
+    run.phaseTime = 0;
+    run.settled = false;
     run.baking = true;
 
-    if (this.vramPool.allocatedCount > phase.pools) {
-      this.vramPool.trimTo(phase.pools);
+    const hotUnits = unitsForWorkingSetGB(phase.hotGB);
+    const totalUnits = hotUnits + COLD_RESERVE_UNITS;
+
+    if (this.vramPool.allocatedCount > totalUnits) {
+      this.benchScene.clearSlots();
+      this.vramPool.trimTo(totalUnits);
     }
 
-    if (phase.pools > this.vramPool.allocatedCount) {
-      const targetGB = (estimateBenchVramMB(phase.pools) / 1024).toFixed(2);
+    if (totalUnits > this.vramPool.allocatedCount) {
+      const targetGB = (workingSetMB(totalUnits) / 1024).toFixed(2);
       this.ui.setBakeOverlay(true, `${phase.shortName}: запікання текстур на GPU до ${targetGB} ГБ...`, 0);
-
-      const bakeRes = await this.vramPool.ensurePoolCount(phase.pools, (prog) => {
-        const curGB = (estimateBenchVramMB(prog.poolsReady) / 1024).toFixed(2);
-        const pct = prog.bakedLayers / Math.max(1, prog.totalLayersToBake);
+      const startUnits = this.vramPool.allocatedCount;
+      const bakeRes = await this.vramPool.ensureUnitCount(totalUnits, (prog) => {
+        const curGB = (workingSetMB(prog.unitsReady) / 1024).toFixed(2);
         this.ui.setBakeOverlay(
           true,
-          `${phase.shortName}: запікання текстур (${prog.bakedLayers}/${prog.totalLayersToBake} шарів · ${curGB} / ${targetGB} ГБ)`,
-          pct
+          `${phase.shortName}: запікання текстур (${prog.unitsReady - startUnits}/${totalUnits - startUnits} блоків · ${curGB} / ${targetGB} ГБ)`,
+          prog.bakedLayers / Math.max(1, prog.totalLayers)
         );
       });
-
       this.ui.setBakeOverlay(false);
-
       if (!bakeRes.ok) {
         if (bakeRes.error !== 'aborted') this._handleVramWall(bakeRes.error);
         return;
@@ -231,16 +262,41 @@ class NovaBenchApp {
 
     if (this.state !== 'RUNNING' || !this.activeRun || this.activeRun.token !== run.token) return;
 
-    run.vramMB = estimateBenchVramMB(phase.pools);
-    run.hotVramMB = estimateBenchVramMB(phase.hotPools);
-    run.rotation = 0;
-    this.benchScene.bindVramPools(this.vramPool, phase.pools, phase.hotPools, 0);
+    run.workingMB = workingSetMB(hotUnits);
+    run.allocMB = workingSetMB(totalUnits);
+    run.nextSwapSec = STREAM_INTERVAL_SEC;
+    this.streamer.reset(totalUnits, hotUnits);
+    this.benchScene.applySlots(this.vramPool, this.streamer);
+    this.benchScene.resetMotion();
     this.metrics.beginPhase(phase);
     this.gpuTimer.reset();
     this.profiler.reset();
-    this.pipeline.resetHistory(); // camera jumps to the path start: no TAA history
+    this.pipeline.resetHistory(); // camera jumps to the path start: no TAA / motion history
+    run.calGpuMs = 0;
+    run.calWallMs = 0;
     run.baking = false;
     run.lastFrameTs = performance.now();
+  }
+
+  /** Warm-up only: choose K so that the GPU always has a full refresh interval of work. */
+  _calibrate(run, phase, wallMs) {
+    if (phase.kind !== 'warmup' || !this.gpuTimer.enabled) return;
+    run.calWallMs += wallMs;
+    if (run.phaseTime < run.calNextSec) return;
+    if (run.calStage === 0) {
+      const gpuMs = this.gpuTimer.getRollingGpuMs();
+      if (Number.isFinite(gpuMs) && gpuMs > 0) {
+        const vsyncMs = 1000 / run.refreshHz;
+        run.K = Math.max(1, Math.min(MAX_FRAMES_PER_RAF, Math.ceil((1.25 * vsyncMs) / gpuMs)));
+        run.calStage = 1;
+      }
+    } else {
+      const busy = run.calWallMs > 0 ? run.calGpuMs / run.calWallMs : 1;
+      if (busy < TARGET_GPU_BUSY && run.K < MAX_FRAMES_PER_RAF) run.K++;
+    }
+    run.calGpuMs = 0;
+    run.calWallMs = 0;
+    run.calNextSec = run.phaseTime + CALIBRATE_WINDOW_SEC;
   }
 
   _tick(now, token) {
@@ -255,50 +311,68 @@ class NovaBenchApp {
 
     const wallMs = now - run.lastFrameTs;
     run.lastFrameTs = now;
-
-    // Animation/phase clock: ignore bogus gaps > 1.5 s (they are still recorded as hitches)
-    const dtSec = (wallMs > 0 && wallMs < 1500 ? wallMs : 16.67) * 0.001;
+    // Phase clock: ignore bogus gaps > 1.5 s (they are still recorded as stalls)
+    const dt = (wallMs > 0 && wallMs < 1500 ? wallMs : 16.67) * 0.001;
     const phase = run.mode.phases[run.phaseIdx];
-    run.phaseElapsedSec += dtSec;
-
-    const progress = Math.min(1, run.phaseElapsedSec / phase.durationSec);
-    this.benchScene.update(progress, progress * PATH_ANIM_SEC);
-
-    // Hot/cold working-set rotation (game phases only)
-    if (phase.hotPools < phase.pools) {
-      const rot = Math.floor(run.phaseElapsedSec / POOL_ROTATE_SEC);
-      if (rot !== run.rotation) {
-        run.rotation = rot;
-        this.benchScene.bindVramPools(this.vramPool, phase.pools, phase.hotPools, rot);
-      }
-    }
+    const K = run.K;
 
     this.gpuTimer.poll(this._onGpuSample);
     this.profiler.poll(this.gpuTimer.lastDisjoint, this._onGpuSample);
-    const tag = this.metrics.frameTag;
-    if (this.metrics.isSettled && (this.frameNo++ % PROFILE_EVERY) === 0 && this.profiler.canBegin) {
-      this.profiler.beginFrame(tag);
-      this.pipeline.renderFrame(this.profiler);
-      this.profiler.endFrame();
-    } else {
-      this.gpuTimer.begin(tag);
-      this.pipeline.renderFrame(null);
-      this.gpuTimer.end();
-    }
 
-    // Every frame is recorded (also multi-second stalls — they are the worst hitches)
-    if (wallMs > 0.5) this.metrics.recordFrame(Math.min(wallMs, 10000));
+    for (let i = 0; i < K; i++) {
+      const t = run.phaseTime + (dt * (i + 1)) / K;
+      if (!run.settled && t >= phase.settleSec) {
+        run.settled = true;
+        this.metrics.markSettled();
+      }
+      // Camera stands at the path start while settling: equal windows = identical frames
+      this.benchScene.update(Math.max(0, t - phase.settleSec));
+
+      // Texture streaming (one unit out, one in)
+      let swapped = false;
+      while (t >= run.nextSwapSec) {
+        run.nextSwapSec += STREAM_INTERVAL_SEC;
+        swapped = this.streamer.rotate() || swapped;
+      }
+      if (swapped) this.benchScene.applySlots(this.vramPool, this.streamer);
+
+      const tag = this.metrics.nextFrameTag();
+      if (this.metrics.isSettled && (this.frameNo++ % PROFILE_EVERY) === 0 && this.profiler.canBegin) {
+        this.profiler.beginFrame(tag);
+        this.pipeline.renderFrame(this.profiler);
+        this.profiler.endFrame();
+      } else {
+        this.gpuTimer.begin(tag);
+        this.pipeline.renderFrame(null);
+        this.gpuTimer.end();
+      }
+    }
+    this.pipeline.present();
+
+    if (wallMs > 0.5) {
+      this.metrics.recordRaf(Math.min(wallMs, 10000), K);
+      run.rafWallSum += wallMs;
+      run.rafWallCount++;
+    }
+    run.phaseTime += dt;
+    this._calibrate(run, phase, wallMs);
 
     if (now - run.lastHudTs >= 250) {
+      const rafMs = run.rafWallCount > 0 ? run.rafWallSum / run.rafWallCount : NaN;
       run.lastHudTs = now;
+      run.rafWallSum = 0;
+      run.rafWallCount = 0;
       this.ui.updateHud({
         phase,
-        elapsedPhaseSec: run.phaseElapsedSec,
-        totalRemainingSec: run.totalRunSec - (run.completedPriorSec + run.phaseElapsedSec),
+        elapsedPhaseSec: run.phaseTime,
+        phaseTotalSec: phase.settleSec + phase.measureSec,
+        totalRemainingSec: run.totalRunSec - (run.completedPriorSec + run.phaseTime),
         liveSnap: this.metrics.getLiveSnapshot(),
         gpuMs: this.gpuTimer.getRollingGpuMs(),
-        vramMB: run.vramMB,
-        hotVramMB: run.hotVramMB
+        rafMs,
+        framesPerRaf: K,
+        workingMB: run.workingMB,
+        allocMB: run.allocMB
       });
     }
 
@@ -307,9 +381,14 @@ class NovaBenchApp {
       this.ui.drawSparkline(this.metrics);
     }
 
-    if (run.phaseElapsedSec >= phase.durationSec) {
-      this.metrics.finishPhase(run.vramMB, { hotVramMB: run.hotVramMB, passMs: this.profiler.takeAverages() });
-      run.completedPriorSec += phase.durationSec;
+    if (run.phaseTime >= phase.settleSec + phase.measureSec) {
+      this.metrics.finishPhase({
+        workingMB: run.workingMB,
+        allocMB: run.allocMB,
+        framesPerRaf: K,
+        passMs: this.profiler.takeAverages()
+      });
+      run.completedPriorSec += phase.settleSec + phase.measureSec;
 
       if (run.phaseIdx + 1 < run.mode.phases.length) {
         this._enterPhase(run.phaseIdx + 1).then(() => {
@@ -331,13 +410,15 @@ class NovaBenchApp {
     if (this.state !== 'RUNNING' || !this.activeRun) return;
     const run = this.activeRun;
     const phase = run.mode.phases[run.phaseIdx];
-    const vramMB = estimateBenchVramMB(this.vramPool.allocatedCount);
-    this.metrics.vramWallInfo = { reason, vramMB, phaseId: phase ? phase.id : null };
+    const allocMB = workingSetMB(this.vramPool.allocatedCount);
+    this.metrics.vramWallInfo = { reason, allocMB, phaseId: phase ? phase.id : null };
     // No-op if the failing phase had not started recording yet (failed while baking)
-    this.metrics.finishPhase(run.vramMB || vramMB, {
-      hotVramMB: run.hotVramMB || vramMB,
+    this.metrics.finishPhase({
+      workingMB: run.workingMB || allocMB,
+      allocMB: run.allocMB || allocMB,
+      framesPerRaf: run.K,
       abortedReason: reason,
-      passMs: this.profiler.takeAverages()
+      passMs: this.contextLost ? null : this.profiler.takeAverages()
     });
     this.ui.setBakeOverlay(false);
     this._finishBenchmark();
@@ -345,27 +426,26 @@ class NovaBenchApp {
 
   _finishBenchmark() {
     const run = this.activeRun;
-    const modeId = run ? run.modeId : 'full';
-    const presetId = run ? run.presetId : 'ultra';
-    const cpuWorkers = run ? run.cpuWorkers : 0;
     this.state = 'REPORT';
     this.activeRun = null;
     this.cpuLoad.stop();
 
-    // Free the heavy pools immediately once results are collected
-    this.vramPool.disposeAll();
-    this.benchScene.invalidateBinding();
+    // Free the heavy texture units as soon as results are collected
+    if (!this.contextLost) this._releaseUnits();
 
     const report = this.metrics.buildFinalReport({
       laptopLabel: this.ui.getLaptopLabel(),
-      modeId,
-      presetId,
-      cpuWorkers,
+      modeId: run ? run.modeId : 'full',
+      presetId: run ? run.presetId : DEFAULT_PRESET,
+      cpuWorkers: run ? run.cpuWorkers : 0,
+      framesPerRaf: run ? run.K : 1,
       preflight: this.preflight,
       gpuTimer: this.gpuTimer
     });
-    this.gpuTimer.reset();
-    this.profiler.reset();
+    if (!this.contextLost) {
+      this.gpuTimer.reset();
+      this.profiler.reset();
+    }
     this.ui.renderReport(report, this.metrics.timeline);
   }
 
@@ -375,8 +455,7 @@ class NovaBenchApp {
     this.cpuLoad.stop();
     this.ui.setBakeOverlay(false);
     this.activeRun = null;
-    this.vramPool.disposeAll();
-    this.benchScene.invalidateBinding();
+    this._releaseUnits();
     this.gpuTimer.reset();
     this.profiler.reset();
     this.state = 'PREFLIGHT';
@@ -388,8 +467,7 @@ class NovaBenchApp {
       window.location.reload();
       return;
     }
-    this.vramPool.disposeAll();
-    this.benchScene.invalidateBinding();
+    this._releaseUnits();
     this.state = 'PREFLIGHT';
     this.ui.showScreen('preflight');
   }

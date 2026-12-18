@@ -4,8 +4,8 @@
  * Passes executed every frame (strictly internal 1920x1080):
  * 1. 3-Cascade Shadow Map (3 x 2048x2048 DepthTexture, depth-only writes, texel-snapped)
  * 2. Camera depth pre-pass + Main HDR Scene Pass (1920x1080 RGBA16F + DepthTexture)
- * 3. Half-Res Horizon SSAO (960x540) + 2-Pass Depth-Aware Bilateral Blur
- * 4. Half-Res Volumetric Light Shafts + Half-Res SSR (960x540)
+ * 3. Full-Res Horizon SSAO + 2-Pass Depth-Aware Bilateral Blur
+ * 4. Half-Res Volumetric Light Shafts, Full-Res SSR, TAA resolve (history ping-pong)
  * 5. Jimenez Dual-Kawase 5-Level Bloom Pyramid (13-tap Karis Down + 9-tap Tent Up)
  * 6. Composite + ACES -> LDR RGBA8 target, then FXAA -> Display Canvas
  *
@@ -30,6 +30,7 @@ import {
   SSR_FRAG,
   BLOOM_DOWNSAMPLE_FRAG,
   BLOOM_UPSAMPLE_FRAG,
+  TAA_FRAG,
   TONEMAP_FRAG,
   FXAA_FRAG
 } from './shaders.js';
@@ -104,7 +105,6 @@ export class RenderPipeline {
       depthTexture: sceneDepth
     });
 
-    // 3. Half-Res SSAO + Bilateral Blur ping-pong (960x540)
     const halfOpts = {
       format: THREE.RGBAFormat,
       type: THREE.HalfFloatType,
@@ -113,13 +113,25 @@ export class RenderPipeline {
       depthBuffer: false,
       stencilBuffer: false
     };
-    this.ssaoTarget = new THREE.WebGLRenderTarget(HALF_WIDTH, HALF_HEIGHT, halfOpts);
-    this.ssaoBlurH = new THREE.WebGLRenderTarget(HALF_WIDTH, HALF_HEIGHT, halfOpts);
-    this.ssaoBlurV = new THREE.WebGLRenderTarget(HALF_WIDTH, HALF_HEIGHT, halfOpts);
+    // 3. Full-res SSAO + bilateral blur ping-pong (RG16F: ao, depth) — native-res AO as in
+    //    current games (GTAO/XeGTAO run at full or near-full resolution at 1080p)
+    const aoOpts = { ...halfOpts, format: THREE.RGFormat };
+    this.ssaoTarget = new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, aoOpts);
+    this.ssaoBlurH = new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, aoOpts);
+    this.ssaoBlurV = new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, aoOpts);
 
-    // 4. Half-Res Volumetric Light Shafts & Screen-Space Reflections (960x540)
+    // 4. Half-res volumetric light shafts, full-res screen-space reflections
     this.volTarget = new THREE.WebGLRenderTarget(HALF_WIDTH, HALF_HEIGHT, halfOpts);
-    this.ssrTarget = new THREE.WebGLRenderTarget(HALF_WIDTH, HALF_HEIGHT, halfOpts);
+    this.ssrTarget = new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, halfOpts);
+
+    // 4B. TAA history ping-pong (RGBA16F, full res)
+    this.taaTargets = [
+      new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, halfOpts),
+      new THREE.WebGLRenderTarget(RENDER_WIDTH, RENDER_HEIGHT, halfOpts)
+    ];
+    this.taaIndex = 0;
+    this.taaHistoryValid = false;
+    this._prevViewProj = new THREE.Matrix4();
 
     // 5. Jimenez 5-level Bloom Pyramid (separate down & up RTs to prevent feedback loops)
     this.bloomDown = [];
@@ -155,7 +167,7 @@ export class RenderPipeline {
         uDepthTex: { value: this.hdrTarget.depthTexture },
         uInvProj: { value: new THREE.Matrix4() },
         uProj: { value: new THREE.Matrix4() },
-        uTexelSize: { value: new THREE.Vector2(1 / HALF_WIDTH, 1 / HALF_HEIGHT) },
+        uTexelSize: { value: new THREE.Vector2(1 / RENDER_WIDTH, 1 / RENDER_HEIGHT) },
         uSsaoSamples: { value: LOAD_PRESETS.ultra.ssaoSamples }
       },
       depthTest: false,
@@ -228,6 +240,23 @@ export class RenderPipeline {
         uSrcTex: { value: null },
         uBaseTex: { value: null },
         uTexelSize: { value: new THREE.Vector2() }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+
+    this.taaMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: TAA_FRAG,
+      uniforms: {
+        uCurrTex: { value: this.hdrTarget.texture },
+        uHistTex: { value: this.taaTargets[1].texture },
+        uDepthTex: { value: this.hdrTarget.depthTexture },
+        uInvViewProj: { value: this._invViewProj },
+        uPrevViewProj: { value: this._prevViewProj },
+        uTexelSize: { value: new THREE.Vector2(1 / RENDER_WIDTH, 1 / RENDER_HEIGHT) },
+        uHistValid: { value: 0.0 }
       },
       depthTest: false,
       depthWrite: false
@@ -331,16 +360,23 @@ export class RenderPipeline {
     outMatrix.multiplyMatrices(this._lightProj, this._lightView);
   }
 
+  /** Next frame starts without TAA history (camera jumped). */
+  resetHistory() {
+    this.taaHistoryValid = false;
+  }
+
   /**
-   * Executes the full 1080p AAA rendering pipeline for one frame.
+   * Executes the full 1080p pipeline for one frame.
+   * `prof` (PassProfiler or null): prof.mark(i) at the start of each pass (see PASS_NAMES).
    */
-  renderFrame() {
+  renderFrame(prof = null) {
     const renderer = this.renderer;
     const cam = this.benchScene.camera;
     const shadowScene = this.benchScene.shadowScene;
     const masks = renderer.state.buffers;
 
     // 1. 3-Cascade Shadow Maps
+    if (prof) prof.mark(0);
     const splits = this._splits;
     splits[0] = cam.near;
     for (let i = 0; i < 3; i++) {
@@ -358,10 +394,13 @@ export class RenderPipeline {
     masks.color.setMask(true);
     masks.depth.setMask(true);
     renderer.clear(true, true, false);
+    if (prof) prof.mark(1);
     renderer.render(this.benchScene.prepassScene, cam);
+    if (prof) prof.mark(2);
     renderer.render(this.benchScene.scene, cam);
 
-    // 3. Half-Res SSAO + Bilateral Blur
+    // 3. Full-res SSAO + bilateral blur
+    if (prof) prof.mark(3);
     this.ssaoMat.uniforms.uProj.value.copy(cam.projectionMatrix);
     this.ssaoMat.uniforms.uInvProj.value.copy(cam.projectionMatrixInverse);
     this.fsQuad.material = this.ssaoMat;
@@ -369,33 +408,50 @@ export class RenderPipeline {
     renderer.render(this.fsScene, this.fsCamera);
 
     this.ssaoBlurMat.uniforms.uAoTex.value = this.ssaoTarget.texture;
-    this.ssaoBlurMat.uniforms.uDir.value.set(1 / HALF_WIDTH, 0);
+    this.ssaoBlurMat.uniforms.uDir.value.set(1 / RENDER_WIDTH, 0);
     this.fsQuad.material = this.ssaoBlurMat;
     renderer.setRenderTarget(this.ssaoBlurH);
     renderer.render(this.fsScene, this.fsCamera);
 
     this.ssaoBlurMat.uniforms.uAoTex.value = this.ssaoBlurH.texture;
-    this.ssaoBlurMat.uniforms.uDir.value.set(0, 1 / HALF_HEIGHT);
+    this.ssaoBlurMat.uniforms.uDir.value.set(0, 1 / RENDER_HEIGHT);
     renderer.setRenderTarget(this.ssaoBlurV);
     renderer.render(this.fsScene, this.fsCamera);
 
     // 4. Half-Res Volumetric Light Shafts
+    if (prof) prof.mark(4);
     this._invViewProj.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).invert();
     this.volMat.uniforms.uCamPos.value.copy(cam.position);
     this.fsQuad.material = this.volMat;
     renderer.setRenderTarget(this.volTarget);
     renderer.render(this.fsScene, this.fsCamera);
 
-    // 4B. Half-Res Screen-Space Reflections
+    // 4B. Full-res Screen-Space Reflections
+    if (prof) prof.mark(5);
     this.ssrMat.uniforms.uProj.value.copy(cam.projectionMatrix);
     this.ssrMat.uniforms.uInvProj.value.copy(cam.projectionMatrixInverse);
     this.fsQuad.material = this.ssrMat;
     renderer.setRenderTarget(this.ssrTarget);
     renderer.render(this.fsScene, this.fsCamera);
 
-    // 5. Jimenez 5-Level Dual-Kawase Bloom
+    // 4C. TAA resolve (reprojected history, 3x3 variance clamp) into the ping-pong target
+    if (prof) prof.mark(6);
+    const taaOut = this.taaTargets[this.taaIndex];
+    const taaHist = this.taaTargets[1 - this.taaIndex];
+    const tu = this.taaMat.uniforms;
+    tu.uHistTex.value = taaHist.texture;
+    tu.uHistValid.value = this.taaHistoryValid ? 1.0 : 0.0;
+    this.fsQuad.material = this.taaMat;
+    renderer.setRenderTarget(taaOut);
+    renderer.render(this.fsScene, this.fsCamera);
+    this._prevViewProj.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    this.taaIndex = 1 - this.taaIndex;
+    this.taaHistoryValid = true;
+
+    // 5. Jimenez 5-Level Dual-Kawase Bloom (from the TAA-resolved image, as in games)
+    if (prof) prof.mark(7);
     this.fsQuad.material = this.bloomDownMat;
-    let srcTex = this.hdrTarget.texture;
+    let srcTex = taaOut.texture;
     let srcW = RENDER_WIDTH;
     let srcH = RENDER_HEIGHT;
     for (let i = 0; i < 5; i++) {
@@ -422,6 +478,8 @@ export class RenderPipeline {
     }
 
     // 6. Composite + ACES -> LDR, then FXAA to the display canvas
+    if (prof) prof.mark(8);
+    this.tonemapMat.uniforms.uSceneTex.value = taaOut.texture;
     this.fsQuad.material = this.tonemapMat;
     renderer.setRenderTarget(this.ldrTarget);
     renderer.render(this.fsScene, this.fsCamera);
@@ -452,6 +510,7 @@ export class RenderPipeline {
     for (const rt of this.bloomDown) rt.dispose();
     for (const rt of this.bloomUp) rt.dispose();
     this.ldrTarget.dispose();
+    for (const rt of this.taaTargets) rt.dispose();
 
     this.ssaoMat.dispose();
     this.ssaoBlurMat.dispose();
@@ -459,6 +518,7 @@ export class RenderPipeline {
     this.ssrMat.dispose();
     this.bloomDownMat.dispose();
     this.bloomUpMat.dispose();
+    this.taaMat.dispose();
     this.tonemapMat.dispose();
     this.fxaaMat.dispose();
     this.fsQuad.geometry.dispose();

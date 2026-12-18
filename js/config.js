@@ -6,7 +6,7 @@
  * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size).
  */
 
-export const BENCH_VERSION = '2.0.0';
+export const BENCH_VERSION = '2.1.0';
 export const COMPARE_PREFIX = 'NB2:';
 
 export const RENDER_WIDTH = 1920;
@@ -15,19 +15,23 @@ export const HALF_WIDTH = 960;
 export const HALF_HEIGHT = 540;
 
 // Shading workload presets. Both laptops MUST use the same preset (compare warns otherwise).
+// v2.1: load moved from geometry to pixels (game-like). Shader loop limits:
+// pomSteps <= 16, lights <= 32, volSteps <= 36, ssaoSamples <= 24, ssrSteps <= 28.
 export const LOAD_PRESETS = {
   ultra: {
     id: 'ultra',
     label: 'Ultra AAA 1080p (RTX 3050 / GTX 1060)',
-    pomSteps: 8,
-    volSteps: 24,
+    pomSteps: 12,
+    lights: 24,
+    volSteps: 32,
     ssaoSamples: 16,
-    ssrSteps: 16
+    ssrSteps: 24
   },
   extreme: {
     id: 'extreme',
     label: 'Extreme AAA 1080p (RTX 3060 / 4060+)',
     pomSteps: 16,
+    lights: 32,
     volSteps: 36,
     ssaoSamples: 24,
     ssrSteps: 28
@@ -43,9 +47,10 @@ export const POOL_BYTES_PER_TEXEL = 1;
 export const MAX_POOLS = 40; // = number of scene sectors (one draw per sector per pass)
 export const BYTES_PER_POOL = Math.round(POOL_TEX_SIZE * POOL_TEX_SIZE * POOL_BYTES_PER_TEXEL * POOL_LAYERS * (4 / 3));
 export const MB_PER_POOL = BYTES_PER_POOL / (1024 * 1024); // ~170.67 MiB
-// HDR RGBA16F + depth, 3x 2048 CSM (depth + unused RGBA8 colour), half-res SSAO/Vol/SSR,
-// bloom pyramid, LDR tonemap target, canvas back buffers, geometry
-export const BASE_RT_MB = 176;
+// HDR RGBA16F + depth (25 MB), 3x 2048 CSM depth + unused RGBA8 colour (101 MB), full-res
+// SSAO RG16F x3 (25 MB), full-res SSR (17 MB), half-res vol (4 MB), TAA x2 (33 MB), bloom
+// pyramid (11 MB), LDR target (8 MB), canvas buffers (17 MB), geometry (~10 MB) ≈ 240 MiB
+export const BASE_RT_MB = 240;
 
 // Time-sliced GPU baking (keeps every rAF slice far below the Windows 2 s TDR limit)
 export const BAKE_LAYERS_PER_FRAME = 16;
@@ -76,8 +81,8 @@ export const CPU_LOAD_BUSY_MS = 10;
 
 // Phase plans. `pools` = total allocated pools, `hotPools` = pools referenced per frame.
 // Sizes (bench only; Chrome itself adds ~0.2-0.4 GB on the dGPU):
-//   12 pools = 2.17 GB, 18 = 3.17 GB, 28 = 4.84 GB (hot 22 = 3.84 GB),
-//   38 = 6.50 GB (hot 30 = 5.17 GB)
+//   12 pools = 2.23 GB, 18 = 3.23 GB, 28 = 4.90 GB (hot 22 = 3.90 GB),
+//   38 = 6.57 GB (hot 30 = 5.23 GB)
 export const RUN_MODES = {
   full: {
     id: 'full',
@@ -123,14 +128,14 @@ export const RUN_MODES = {
       {
         id: 'p3_game5',
         index: 3,
-        name: 'Фаза 3: Гра ~5 ГБ (кадр ~3.8 ГБ)',
+        name: 'Фаза 3: Гра ~5 ГБ (кадр ~3.9 ГБ)',
         shortName: 'P3 Гра 5 ГБ',
         durationSec: 45,
         settleSec: 3,
         pools: 28,
         hotPools: 22,
         scored: true,
-        desc: 'Сучасна гра середніх налаштувань: 4.8 ГБ текстур, у кадрі ~3.8 ГБ, кожні 1.5 с підвантаження нової зони.'
+        desc: 'Сучасна гра середніх налаштувань: 4.9 ГБ текстур, у кадрі ~3.9 ГБ, кожні 1.5 с підвантаження нової зони.'
       },
       {
         id: 'p4_game7',
@@ -202,14 +207,14 @@ export const RUN_MODES = {
       {
         id: 'p3_game5',
         index: 3,
-        name: 'Фаза 3: Гра ~5 ГБ (кадр ~3.8 ГБ)',
+        name: 'Фаза 3: Гра ~5 ГБ (кадр ~3.9 ГБ)',
         shortName: 'P3 Гра 5 ГБ',
         durationSec: 30,
         settleSec: 3,
         pools: 28,
         hotPools: 22,
         scored: true,
-        desc: '4.8 ГБ текстур, у кадрі ~3.8 ГБ, підвантаження нової зони кожні 1.5 с.'
+        desc: '4.9 ГБ текстур, у кадрі ~3.9 ГБ, підвантаження нової зони кожні 1.5 с.'
       },
       {
         id: 'p5_repeat',

@@ -225,8 +225,9 @@ uniform vec3 uCsmSplits;
 
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
-uniform vec3 uPointPos[8];
-uniform vec3 uPointColor[8];
+uniform vec3 uPointPos[32];
+uniform vec3 uPointColor[32];
+uniform int uLightCount;
 uniform float uLodBias;
 uniform float uTime;
 uniform int uPomSteps;
@@ -391,20 +392,25 @@ void main() {
     mapH = 1.0 - hA;
   }
 
-  // Three texture reads per pixel from different layers (like albedo + detail + ORM maps in games)
+  // Five texture reads per pixel from different layers, like a modern material:
+  // albedo/height (POM) + detail albedo + ORM + detail normal + macro variation
   float nextLayer = mod(layerIdx + 5.0, uPoolLayers);
   float thirdLayer = mod(layerIdx + 11.0, uPoolLayers);
+  float fourthLayer = mod(layerIdx + 17.0, uPoolLayers);
+  float fifthLayer = mod(layerIdx + 23.0, uPoolLayers);
   float hB = texture(uTexArray, vec3(curUv * 1.73 + vec2(0.31, 0.17), nextLayer), uLodBias).r;
   float hC = texture(uTexArray, vec3(curUv * 2.89 - vec2(0.19, 0.43), thirdLayer), uLodBias).r;
+  float hD = texture(uTexArray, vec3(curUv * 4.31 + vec2(0.11, 0.53), fourthLayer), uLodBias).r;
+  float hE = texture(uTexArray, vec3(curUv * 0.37 + vec2(0.71, 0.29), fifthLayer), uLodBias).r;
 
   vec3 tint = uPoolTint * mix(0.82, 1.18, fract(layerIdx * 0.6180339));
-  vec3 albedoSRGB = tint * (0.45 + 0.75 * hA) * (0.80 + 0.40 * hB);
+  vec3 albedoSRGB = tint * (0.45 + 0.75 * hA) * (0.80 + 0.40 * hB) * (0.85 + 0.30 * hE);
   vec3 albedo = pow(clamp(albedoSRGB, vec3(0.001), vec3(0.96)), vec3(2.2)); // Linear space
   float rough = clamp(mix(0.86, 0.24, hC) + (hB - 0.5) * 0.2, 0.10, 0.95);
   float metal = vMetal;
 
-  // Screen-space bump perturbation from POM-displaced height
-  float lum = hA + 0.35 * hC;
+  // Screen-space bump perturbation from POM-displaced height + detail normal
+  float lum = hA + 0.35 * hC + 0.25 * hD;
   float dhdx = dFdx(lum);
   float dhdy = dFdy(lum);
   float det = dot(dpdx, dp2perp);
@@ -420,8 +426,9 @@ void main() {
   float shadow = (NdotL > 0.001) ? computeShadow(vWorldPos, N, NdotL) : 0.0;
   vec3 Lo = evalPBR(N, V, uSunDir, uSunColor * shadow, albedo, rough, metal, F0);
 
-  // 2. 8 Dynamic Point Lights (courtyard beacons)
-  for (int i = 0; i < 8; i++) {
+  // 2. Dynamic point lights (uLightCount of 32, courtyard beacons; forward+-style loop)
+  for (int i = 0; i < 32; i++) {
+    if (i >= uLightCount) break;
     vec3 toL = uPointPos[i] - vWorldPos;
     float dist2 = dot(toL, toL);
     if (dist2 < 784.0) { // 28m cutoff
@@ -905,6 +912,55 @@ void main() {
   vec3 up = sum * (1.0 / 16.0);
   vec3 base = texture(uBaseTex, vUv).rgb;
   outColor = vec4(base + up, 1.0);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 9B. TAA RESOLVE: camera reprojection from depth + 3x3 variance clipping of history
+//     (the standard modern-game temporal pass; full-res RGBA16F read/write traffic)
+// ---------------------------------------------------------------------------
+export const TAA_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uCurrTex;
+uniform sampler2D uHistTex;
+uniform sampler2D uDepthTex;
+uniform mat4 uInvViewProj;
+uniform mat4 uPrevViewProj;
+uniform vec2 uTexelSize;
+uniform float uHistValid;
+
+in vec2 vUv;
+out vec4 outColor;
+
+void main() {
+  vec3 c = texture(uCurrTex, vUv).rgb;
+  vec3 m1 = c;
+  vec3 m2 = c * c;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      if (x == 0 && y == 0) continue;
+      vec3 s = texture(uCurrTex, vUv + vec2(float(x), float(y)) * uTexelSize).rgb;
+      m1 += s;
+      m2 += s * s;
+    }
+  }
+  m1 *= (1.0 / 9.0);
+  m2 *= (1.0 / 9.0);
+  vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+  vec3 lo = m1 - 1.25 * sigma;
+  vec3 hi = m1 + 1.25 * sigma;
+
+  float depth = texture(uDepthTex, vUv).r;
+  vec4 wp = uInvViewProj * vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+  wp /= wp.w;
+  vec4 pc = uPrevViewProj * wp;
+  vec2 prevUv = (pc.xy / max(pc.w, 1e-5)) * 0.5 + 0.5;
+
+  vec3 h = clamp(texture(uHistTex, prevUv).rgb, lo, hi);
+  bool inside = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+  float w = (uHistValid > 0.5 && inside && pc.w > 0.0) ? 0.88 : 0.0;
+  outColor = vec4(mix(c, h, w), 1.0);
 }
 `;
 

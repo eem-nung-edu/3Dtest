@@ -65,15 +65,22 @@ export class GpuTimerRing {
     this.activeQuery = null;
   }
 
-  /** Non-blocking poll; calls onSample(ms, tag) for every finished query, in order. */
+  /**
+   * Non-blocking poll; calls onSample(ms, tag) for every finished query, in order.
+   * Reads GPU_DISJOINT_EXT exactly once per call (reading resets it) and exposes it as
+   * `lastDisjoint` so the PassProfiler can use the same flag.
+   */
   poll(onSample) {
-    if (!this.enabled || this.pendingQ.length === 0) return;
+    this.lastDisjoint = false;
+    if (!this.enabled) return;
     const gl = this.gl;
     if (gl.getParameter(this.ext.GPU_DISJOINT_EXT)) {
+      this.lastDisjoint = true;
       this.discarded += this.pendingQ.length;
       this._dropPending();
       return;
     }
+    if (this.pendingQ.length === 0) return;
     while (this.pendingQ.length > 0) {
       const q = this.pendingQ[0];
       if (!gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) break;
@@ -125,6 +132,144 @@ export class GpuTimerRing {
     this.discarded = 0;
     this.skipped = 0;
   }
+}
+
+export const PASS_NAMES = ['shadow', 'prepass', 'main', 'ssao', 'vol', 'ssr', 'taa', 'bloom', 'post'];
+const PASS_LABELS = ['тіні', 'pre-pass', 'основний', 'SSAO', "об'єм. світло", 'SSR', 'TAA', 'bloom', 'тонмап+FXAA'];
+const MAX_PENDING_PROFILES = 3;
+
+/**
+ * Per-pass GPU timing on every Nth frame (sequential TIME_ELAPSED queries — they cannot
+ * overlap the whole-frame query, so a profiled frame replaces it; the pass sum is fed back
+ * as that frame's GPU sample). Answers "what does this load actually stress?".
+ */
+export class PassProfiler {
+  constructor(gl) {
+    this.gl = gl;
+    this.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    this.enabled = Boolean(this.ext);
+    this.pending = [];
+    this.cur = null;
+    this.curTag = 0;
+    this.curPass = -1;
+    this.sums = new Float64Array(PASS_NAMES.length);
+    this.tmp = new Float64Array(PASS_NAMES.length);
+    this.count = 0;
+  }
+
+  get canBegin() {
+    return this.enabled && !this.cur && this.pending.length < MAX_PENDING_PROFILES;
+  }
+
+  beginFrame(tag) {
+    this.cur = new Array(PASS_NAMES.length).fill(null);
+    this.curTag = tag;
+    this.curPass = -1;
+  }
+
+  /** Called by the pipeline at the start of each pass. No-op when not profiling. */
+  mark(passIdx) {
+    if (!this.cur) return;
+    const gl = this.gl;
+    if (this.curPass >= 0) gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+    this.curPass = -1;
+    const q = gl.createQuery();
+    if (!q) return;
+    this.cur[passIdx] = q;
+    gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
+    this.curPass = passIdx;
+  }
+
+  endFrame() {
+    if (!this.cur) return;
+    if (this.curPass >= 0) this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+    this.pending.push({ qs: this.cur, tag: this.curTag });
+    this.cur = null;
+    this.curPass = -1;
+  }
+
+  poll(disjoint, onTotal) {
+    if (!this.enabled || this.pending.length === 0) return;
+    const gl = this.gl;
+    if (disjoint) {
+      this._dropPending();
+      return;
+    }
+    while (this.pending.length > 0) {
+      const p = this.pending[0];
+      let ready = true;
+      for (const q of p.qs) {
+        if (q && !gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) {
+          ready = false;
+          break;
+        }
+      }
+      if (!ready) break;
+      let total = 0;
+      for (let i = 0; i < p.qs.length; i++) {
+        const q = p.qs[i];
+        let ms = 0;
+        if (q) {
+          ms = gl.getQueryParameter(q, gl.QUERY_RESULT) * 1e-6;
+          gl.deleteQuery(q);
+        }
+        this.tmp[i] = ms;
+        total += ms;
+      }
+      this.pending.shift();
+      if (total > 0 && total < 10000) {
+        for (let i = 0; i < this.tmp.length; i++) this.sums[i] += this.tmp[i];
+        this.count++;
+        if (onTotal) onTotal(total, p.tag);
+      }
+    }
+  }
+
+  /** Average ms per pass since the last call (null if no profiled frames), then resets. */
+  takeAverages() {
+    if (this.count === 0) return null;
+    const out = { frames: this.count };
+    for (let i = 0; i < PASS_NAMES.length; i++) {
+      out[PASS_NAMES[i]] = Math.round((this.sums[i] / this.count) * 100) / 100;
+    }
+    this.sums.fill(0);
+    this.count = 0;
+    return out;
+  }
+
+  _dropPending() {
+    for (const p of this.pending) for (const q of p.qs) if (q) this.gl.deleteQuery(q);
+    this.pending.length = 0;
+  }
+
+  reset() {
+    if (!this.enabled) return;
+    if (this.cur) {
+      if (this.curPass >= 0) {
+        try {
+          this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+        } catch {
+          // context lost
+        }
+      }
+      for (const q of this.cur) if (q) this.gl.deleteQuery(q);
+      this.cur = null;
+      this.curPass = -1;
+    }
+    this._dropPending();
+    this.sums.fill(0);
+    this.count = 0;
+  }
+}
+
+export function formatPassBreakdown(passMs) {
+  if (!passMs) return null;
+  let total = 0;
+  const parts = PASS_NAMES.map((n, i) => {
+    total += passMs[n] || 0;
+    return `${PASS_LABELS[i]} ${(passMs[n] || 0).toFixed(1)}`;
+  });
+  return `${parts.join(' · ')} = ${total.toFixed(1)} мс`;
 }
 
 /** Sorted-copy statistics of the first `n` values of `buf` (ms). Uses `scratch` (no alloc). */
@@ -212,6 +357,11 @@ export class MetricsRecorder {
     return this.serial;
   }
 
+  /** True once the current scored phase has passed its settle time. */
+  get isSettled() {
+    return Boolean(this.currentPhase && this.currentPhase.scored && this.settled);
+  }
+
   /** Hot path: one call per rendered frame with the wall delta (ms). Zero allocations. */
   recordFrame(wallMs) {
     this.sparkBuf[this.sparkHead] = wallMs;
@@ -267,7 +417,7 @@ export class MetricsRecorder {
    * Finalizes the current scored phase. Always clears `currentPhase`, so a second call
    * (e.g. OOM while entering the next phase) can never duplicate a result.
    */
-  finishPhase(vramMB, { hotVramMB = vramMB, abortedReason = null } = {}) {
+  finishPhase(vramMB, { hotVramMB = vramMB, abortedReason = null, passMs = null } = {}) {
     const phase = this.currentPhase;
     this.currentPhase = null;
     if (!phase || !phase.scored) return null;
@@ -284,7 +434,8 @@ export class MetricsRecorder {
       gpuFrames: this.gpuCount,
       durationMs: this.phaseElapsedMs,
       overflow: this.overflow,
-      abortedReason
+      abortedReason,
+      passMs
     };
 
     if (n < 5) {
@@ -449,6 +600,10 @@ export class MetricsRecorder {
       } else {
         diagnosis.push({ level: 'ok', text: `Стабільність: наприкінці тесту ${stabilityPct.toFixed(1)}% від початкової швидкості.` });
       }
+    }
+    for (const p of [p1, p3]) {
+      const txt = p && formatPassBreakdown(p.passMs);
+      if (txt) diagnosis.push({ level: 'ok', text: `Розподіл GPU-часу, ${p.shortName}: ${txt}` });
     }
     if (this.focusInterrupted) {
       diagnosis.push({ level: 'warn', text: 'Під час тесту вкладка втрачала фокус (Alt-Tab) — краще повторити без згортання.' });

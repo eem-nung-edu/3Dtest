@@ -21,12 +21,14 @@ import { runPreflight } from './preflight.js';
 import { VramPoolManager } from './vram-pool.js';
 import { BenchmarkScene } from './scene-builder.js';
 import { RenderPipeline } from './render-pipeline.js';
-import { GpuTimerRing, MetricsRecorder } from './metrics.js';
+import { GpuTimerRing, MetricsRecorder, PassProfiler } from './metrics.js';
 import { BenchUI } from './ui.js';
 
 // Animation seconds per full camera path: the same path position always renders the same
 // frame (lights, foliage) regardless of phase length -> P1 and P5 are directly comparable.
 const PATH_ANIM_SEC = 40;
+// Every Nth settled frame is profiled per pass instead of timed as a whole
+const PROFILE_EVERY = 16;
 
 /** Game-like CPU load: N busy worker threads (see cpu-load.worker.js). */
 class CpuLoad {
@@ -77,6 +79,8 @@ class NovaBenchApp {
 
     this.gl = this.renderer.getContext();
     this.gpuTimer = new GpuTimerRing(this.gl);
+    this.profiler = new PassProfiler(this.gl);
+    this.frameNo = 0;
     this.metrics = new MetricsRecorder();
     this.vramPool = new VramPoolManager(this.renderer);
     this.benchScene = new BenchmarkScene();
@@ -156,6 +160,7 @@ class NovaBenchApp {
     this.metrics.resetRun(this.preflight?.refreshHz || 60);
     this.gpuTimer.reset();
     this.gpuTimer.resetCounters();
+    this.profiler.reset();
     this.vramPool.disposeAll();
     this.benchScene.invalidateBinding();
 
@@ -232,6 +237,8 @@ class NovaBenchApp {
     this.benchScene.bindVramPools(this.vramPool, phase.pools, phase.hotPools, 0);
     this.metrics.beginPhase(phase);
     this.gpuTimer.reset();
+    this.profiler.reset();
+    this.pipeline.resetHistory(); // camera jumps to the path start: no TAA history
     run.baking = false;
     run.lastFrameTs = performance.now();
   }
@@ -267,9 +274,17 @@ class NovaBenchApp {
     }
 
     this.gpuTimer.poll(this._onGpuSample);
-    this.gpuTimer.begin(this.metrics.frameTag);
-    this.pipeline.renderFrame();
-    this.gpuTimer.end();
+    this.profiler.poll(this.gpuTimer.lastDisjoint, this._onGpuSample);
+    const tag = this.metrics.frameTag;
+    if (this.metrics.isSettled && (this.frameNo++ % PROFILE_EVERY) === 0 && this.profiler.canBegin) {
+      this.profiler.beginFrame(tag);
+      this.pipeline.renderFrame(this.profiler);
+      this.profiler.endFrame();
+    } else {
+      this.gpuTimer.begin(tag);
+      this.pipeline.renderFrame(null);
+      this.gpuTimer.end();
+    }
 
     // Every frame is recorded (also multi-second stalls — they are the worst hitches)
     if (wallMs > 0.5) this.metrics.recordFrame(Math.min(wallMs, 10000));
@@ -293,7 +308,7 @@ class NovaBenchApp {
     }
 
     if (run.phaseElapsedSec >= phase.durationSec) {
-      this.metrics.finishPhase(run.vramMB, { hotVramMB: run.hotVramMB });
+      this.metrics.finishPhase(run.vramMB, { hotVramMB: run.hotVramMB, passMs: this.profiler.takeAverages() });
       run.completedPriorSec += phase.durationSec;
 
       if (run.phaseIdx + 1 < run.mode.phases.length) {
@@ -319,7 +334,11 @@ class NovaBenchApp {
     const vramMB = estimateBenchVramMB(this.vramPool.allocatedCount);
     this.metrics.vramWallInfo = { reason, vramMB, phaseId: phase ? phase.id : null };
     // No-op if the failing phase had not started recording yet (failed while baking)
-    this.metrics.finishPhase(run.vramMB || vramMB, { hotVramMB: run.hotVramMB || vramMB, abortedReason: reason });
+    this.metrics.finishPhase(run.vramMB || vramMB, {
+      hotVramMB: run.hotVramMB || vramMB,
+      abortedReason: reason,
+      passMs: this.profiler.takeAverages()
+    });
     this.ui.setBakeOverlay(false);
     this._finishBenchmark();
   }
@@ -346,6 +365,7 @@ class NovaBenchApp {
       gpuTimer: this.gpuTimer
     });
     this.gpuTimer.reset();
+    this.profiler.reset();
     this.ui.renderReport(report, this.metrics.timeline);
   }
 
@@ -358,6 +378,7 @@ class NovaBenchApp {
     this.vramPool.disposeAll();
     this.benchScene.invalidateBinding();
     this.gpuTimer.reset();
+    this.profiler.reset();
     this.state = 'PREFLIGHT';
     this.ui.showScreen('preflight');
   }

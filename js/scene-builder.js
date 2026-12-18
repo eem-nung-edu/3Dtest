@@ -28,6 +28,7 @@ import {
 
 // Architecture instances (index ranges below are tuned for exactly this count)
 const TOTAL_INSTANCES = 2400;
+const MAX_LIGHTS = 32; // must match uPointPos[32] / uPointColor[32] in PBR_FRAG
 if (TOTAL_INSTANCES % MAX_POOLS !== 0) {
   throw new Error('TOTAL_INSTANCES must be divisible by MAX_POOLS');
 }
@@ -58,11 +59,12 @@ function createRng(seed) {
 
 /**
  * Builds a single high-detail architectural block geometry (fluted beveled monolith)
- * ~1,152 triangles per instance -> 2,400 instances ≈ 2.76M triangles per pass.
+ * 528 triangles per instance -> 2,400 instances ≈ 1.27M triangles per pass (v2.0 had
+ * 1,152 -> 2.76M x 5 passes ≈ 14M tris/frame: geometry-bound, unlike real games).
  */
 function createDetailedPillarGeometry() {
-  // Cylinder with 24 radial segments & 16 height segments + chamfered capital/base profile
-  const geo = new THREE.CylinderGeometry(0.88, 1.05, 4.2, 24, 16, false);
+  // Cylinder with 24 radial segments (12 flutes) & 10 height segments + capital/base bands
+  const geo = new THREE.CylinderGeometry(0.88, 1.05, 4.2, 24, 10, false);
   const pos = geo.attributes.position;
   const uv = geo.attributes.uv;
 
@@ -86,6 +88,15 @@ function createDetailedPillarGeometry() {
   }
   geo.computeVertexNormals();
   return geo;
+}
+
+/**
+ * Low-poly shadow proxy (shadow LOD as in games): 8-sided, 32 triangles, slightly INSIDE
+ * the visible pillar (vertex radius <= the flute minimum, 0.1 shorter) so lit surfaces
+ * never self-shadow against the proxy.
+ */
+function createShadowProxyGeometry() {
+  return new THREE.CylinderGeometry(0.8, 0.95, 4.1, 8, 1, false);
 }
 
 /**
@@ -173,9 +184,11 @@ export class BenchmarkScene {
       new THREE.Vector3(12.5, 5.0, 3.0),
       new THREE.Vector3(4.0, 10.5, 9.5)
     ];
-    for (let i = 0; i < 8; i++) {
+    // 32 light slots (shader loops over uLightCount of them); dimmer than the old 8 so the
+    // scene brightness stays similar with 24-32 active lights
+    for (let i = 0; i < MAX_LIGHTS; i++) {
       this.pointPositions.push(new THREE.Vector3());
-      this.pointColors.push(palette[i]);
+      this.pointColors.push(palette[i % palette.length].clone().multiplyScalar(0.4));
     }
 
     // Shared shadow uniforms updated by render pipeline every frame
@@ -191,6 +204,7 @@ export class BenchmarkScene {
       uSunColor: { value: this.sunColor },
       uPointPos: { value: this.pointPositions },
       uPointColor: { value: this.pointColors },
+      uLightCount: { value: LOAD_PRESETS.ultra.lights },
       uLodBias: { value: 0.0 },
       uPoolLayers: { value: POOL_LAYERS },
       uTime: { value: 0.0 },
@@ -268,12 +282,13 @@ export class BenchmarkScene {
   _buildAmphitheater() {
     const rng = createRng(20261218);
     const baseGeo = createDetailedPillarGeometry();
+    this.shadowProxyGeo = createShadowProxyGeometry(); // shared by all 40 shadow meshes
     const trisPerInstance = baseGeo.index
       ? baseGeo.index.count / 3
       : baseGeo.attributes.position.count / 3;
 
     // 2,400 architectural transforms evenly across MAX_POOLS interleaved sectors (60 per sector)
-    // Concentric amphitheater tiers + paved courtyard tiles + overhead lintels (~2.76M tris)
+    // Concentric amphitheater tiers + paved courtyard tiles + overhead lintels (~1.27M tris)
     const totalInstances = TOTAL_INSTANCES;
 
     const matricesBySector = Array.from({ length: MAX_POOLS }, () => []);
@@ -397,7 +412,8 @@ export class BenchmarkScene {
       this.sectorMaterials.push(mat);
 
       // Shadow-pass mirror mesh sharing the exact same instanceMatrix buffer
-      const smesh = new THREE.InstancedMesh(geo, this.csmArchMaterial, count);
+      // Shadow LOD: low-poly proxy, same instance transforms
+      const smesh = new THREE.InstancedMesh(this.shadowProxyGeo, this.csmArchMaterial, count);
       smesh.instanceMatrix = mesh.instanceMatrix;
       smesh.frustumCulled = false;
       this.shadowScene.add(smesh);
@@ -546,6 +562,7 @@ export class BenchmarkScene {
 
   setLoadPreset(preset) {
     this.sharedUniforms.uPomSteps.value = preset.pomSteps;
+    this.sharedUniforms.uLightCount.value = Math.min(MAX_LIGHTS, preset.lights);
   }
 
   /**
@@ -567,9 +584,9 @@ export class BenchmarkScene {
     this.csmUniforms.uTime.value = globalTimeSec;
 
     // Deterministic orbiting dynamic point lights
-    for (let i = 0; i < 8; i++) {
-      const ang = globalTimeSec * (0.28 + (i % 3) * 0.09) + (i * Math.PI * 2.0) / 8.0;
-      const rad = 10.5 + (i % 3) * 7.2;
+    for (let i = 0; i < MAX_LIGHTS; i++) {
+      const ang = globalTimeSec * (0.28 + (i % 3) * 0.09) + (i * Math.PI * 2.0) / MAX_LIGHTS;
+      const rad = 8.5 + (i % 4) * 6.0;
       const y = 3.2 + Math.sin(globalTimeSec * 0.9 + i * 1.3) * 2.2;
       this.pointPositions[i].set(Math.cos(ang) * rad, y, Math.sin(ang) * rad);
     }
@@ -577,6 +594,7 @@ export class BenchmarkScene {
 
   destroy() {
     for (const m of this.sectorMeshes) m.geometry.dispose();
+    if (this.shadowProxyGeo) this.shadowProxyGeo.dispose();
     for (const mat of this.sectorMaterials) mat.dispose();
     if (this.foliageMesh) this.foliageMesh.geometry.dispose();
     if (this.foliageMaterial) this.foliageMaterial.dispose();

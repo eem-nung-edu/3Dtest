@@ -238,8 +238,13 @@ class NovaBenchApp {
     run.globalTimeSec += dtSec;
 
     // Deterministic camera & lighting update
+    // In Thermal Stress (p4_thermal), fly 3 identical full orbits with identical light/sway phase
+    // so Orbit 1 (0..33%) and Orbit 3 (67..100%) render the EXACT same camera angles & pixels!
     const phaseProgress = Math.min(1, run.phaseElapsedSec / phase.durationSec);
-    this.benchScene.update(phaseProgress, run.globalTimeSec, phase.streaming);
+    const isThermal = phase.id === 'p4_thermal';
+    const camProgress = isThermal ? (phaseProgress * 3.0) % 1.0 : phaseProgress;
+    const animTimeSec = isThermal ? camProgress * 18.0 : run.globalTimeSec;
+    this.benchScene.update(camProgress, animTimeSec, phase.streaming);
 
     // Poll ALL completed GPU hardware timer queries (zero dropped samples!)
     this.gpuTimer.poll((ms) => this.metrics.recordGpuSample(ms));

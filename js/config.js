@@ -4,7 +4,7 @@
  * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size)
  */
 
-export const BENCH_VERSION = '1.2.1';
+export const BENCH_VERSION = '1.2.2';
 
 export const RENDER_WIDTH = 1920;
 export const RENDER_HEIGHT = 1080;

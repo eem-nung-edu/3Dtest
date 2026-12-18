@@ -313,11 +313,13 @@ export class MetricsRecorder {
     }
     const stutterPct = (stutterFrames / n) * 100;
 
-    // Non-overlapping Thermal Stability window for Phase 4 (first 35% vs last 35%, max 15s)
+    // Identical-Orbit Thermal Stability for Thermal Stress (Orbit 1 [0..33%] vs Orbit 3 [67..100%])
+    // Because camera, point lights, and sway repeat identically across 3 orbits, non-throttling GPUs
+    // score ~100.0% ± 0.5% and even a 5% thermal/TGP clock drop is immediately exposed.
     let thermalStabilityPct = null;
     let gpuThermalStabilityPct = null;
     if (phase.id === 'p4_thermal' && this.phaseElapsedMs > 12000) {
-      const winMs = Math.min(15000, this.phaseElapsedMs * 0.35);
+      const winMs = this.phaseElapsedMs / 3.0;
       const lastStart = this.phaseElapsedMs - winMs;
 
       let fSum = 0, fCnt = 0, lSum = 0, lCnt = 0;

@@ -434,22 +434,17 @@ export class MetricsRecorder {
       if (halfCap) vsyncQuantizedPhases++;
     }
 
-    // Helper: pick VSync-immune GPU metric if available, while still catching PCIe wall stalls
+    // Helper: pick VSync-immune GPU metric if available (no double stutter penalty!)
     const effAvg = (p) => {
       if (!p || p.frames < 5) return 0;
       return !Number.isNaN(p.avgGpuFps) ? p.avgGpuFps : p.avgFps;
     };
     const effLow1 = (p) => {
       if (!p || p.frames < 5) return 0;
-      if (!Number.isNaN(p.gpu1LowFps)) {
-        // Penalize if severe wall-time PCIe stutter occurs outside GPU query brackets
-        const wallStutterPen = p.stutterPct > 5 ? Math.max(0.35, 1 - p.stutterPct * 0.015) : 1.0;
-        return p.gpu1LowFps * wallStutterPen;
-      }
-      return p.low1Fps;
+      return !Number.isNaN(p.gpu1LowFps) ? p.gpu1LowFps : p.low1Fps;
     };
 
-    // Spillover Penalty at 4.5 GB (Phase 3 vs Phase 1) — primary 4GB vs 6GB discriminator
+    // Spillover Penalty at 4.5 GB (Phase 4 vs Phase 1) — primary 4GB vs 6GB discriminator
     let spilloverPenaltyPct = 0;
     if (this.vramWallInfo && this.vramWallInfo.vramMB < 5000) {
       spilloverPenaltyPct = 100;
@@ -480,18 +475,18 @@ export class MetricsRecorder {
     const p2Score = p2 ? (effAvg(p2) * 0.55 + effLow1(p2) * 0.45) : p1Score * 0.8;
     const esportsIndex = Math.round((p1Score * 0.6 + p2Score * 0.4) * 100);
 
-    // Modern AAA Playability Index:
-    // 20% P2 (3.2GB) + 40% P3 (4.5GB) + 20% P4 (Thermal) + 20% P5 (6.8GB Overbudget)
+    // Modern AAA Playability Index (single fair pacing penalty — zero double-counting!):
+    // 25% P2 (3.2GB) + 20% P3 (Thermal 2.9GB) + 35% P4 (4.5GB High) + 20% P5 (6.8GB Ultra)
     const scoreHeavy = (p) => {
       if (!p || p.frames < 5) return 0;
-      const stutterMult = Math.max(0.35, 1 - p.stutterPct * 0.012);
-      return (effAvg(p) * 0.3 + effLow1(p) * 0.7) * stutterMult;
+      const pacingMult = Math.max(0.65, 1 - p.stutterPct * 0.008);
+      return (effAvg(p) * 0.35 + effLow1(p) * 0.65) * pacingMult;
     };
     const p3Score = (this.vramWallInfo && this.vramWallInfo.vramMB < 5000) ? 0 : scoreHeavy(p3);
     const p5Score = (this.vramWallInfo && this.vramWallInfo.vramMB >= 5000) ? 0 : scoreHeavy(p5);
     const thermalMult = thermalStabilityPct != null ? Math.min(1.0, Math.max(0.7, thermalStabilityPct / 95)) : 1.0;
-    const p4Score = p4 ? (effAvg(p4) * 0.45 + effLow1(p4) * 0.55) * thermalMult : p2Score * 0.85;
-    const aaaIndex = Math.round((p2Score * 0.20 + p3Score * 0.40 + p4Score * 0.20 + p5Score * 0.20) * 100);
+    const p4Score = p4 ? (effAvg(p4) * 0.50 + effLow1(p4) * 0.50) * thermalMult : p2Score * 0.85;
+    const aaaIndex = Math.round((p2Score * 0.25 + p4Score * 0.20 + p3Score * 0.35 + p5Score * 0.20) * 100);
 
     // Plain-Ukrainian automated hardware diagnosis
     const diagnosis = [];
@@ -515,7 +510,7 @@ export class MetricsRecorder {
     } else if (spilloverPenaltyPct >= 35 || (p3 && p3.stutterPct >= 15)) {
       diagnosis.push({
         level: 'danger',
-        text: `Сильний VRAM Spillover вже на 4.5 ГБ (Фаза 3): 1% Low просів на ${spilloverPenaltyPct.toFixed(0)}%, статери ${p3 ? p3.stutterPct.toFixed(1) : 0}%. Типова поведінка карти на 4 ГБ у сучасних іграх.`
+        text: `Сильний VRAM Spillover на 4.5 ГБ (Фаза 4): 1% Low просів на ${spilloverPenaltyPct.toFixed(0)}%, статери ${p3 ? p3.stutterPct.toFixed(1) : 0}%. Відповідає важким AAA без авто-зниження текстур (типова стіна 4 ГБ).`
       });
     } else if (spilloverPenaltyPct >= 18) {
       diagnosis.push({
@@ -525,7 +520,7 @@ export class MetricsRecorder {
     } else {
       diagnosis.push({
         level: 'ok',
-        text: `На 4.5 ГБ (Фаза 3) відмінна резидентність VRAM — 1% Low тримається рівно (втрата лише ${spilloverPenaltyPct.toFixed(0)}%).`
+        text: `На 4.5 ГБ (Фаза 4) відмінна резидентність VRAM — 1% Low тримається рівно (втрата лише ${spilloverPenaltyPct.toFixed(0)}%).`
       });
     }
 
@@ -547,12 +542,12 @@ export class MetricsRecorder {
       if (thermalStabilityPct < 88) {
         diagnosis.push({
           level: 'warn',
-          text: `Виявлено тепловий або TGP-тротлінг у Фазі 4: продуктивність впала до ${thermalStabilityPct.toFixed(1)}% від стартової. Перевірте систему охолодження!`
+          text: `Виявлено тепловий або TGP-тротлінг у Фазі 3 (чистий прогрів 2.9 ГБ): продуктивність впала до ${thermalStabilityPct.toFixed(1)}% від стартової. Перевірте систему охолодження!`
         });
       } else {
         diagnosis.push({
           level: 'ok',
-          text: `Стабільність під навантаженням (Фаза 4): ${thermalStabilityPct.toFixed(1)}% — система охолодження та ліміт живлення тримають частоти рівно.`
+          text: `Чиста стабільність охолодження та TGP (Фаза 3, 2.9 ГБ): ${thermalStabilityPct.toFixed(1)}% — система охолодження тримає частоти рівно.`
         });
       }
     }

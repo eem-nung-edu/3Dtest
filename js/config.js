@@ -4,7 +4,7 @@
  * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size)
  */
 
-export const BENCH_VERSION = '1.2.0';
+export const BENCH_VERSION = '1.2.1';
 
 export const RENDER_WIDTH = 1920;
 export const RENDER_HEIGHT = 1080;
@@ -59,13 +59,14 @@ export const CSM_SPLITS = [16, 52, 165]; // Far planes in world meters for casca
 export const MAX_PHASE_FRAMES = 12000;
 
 // Two timing profiles for Nova Poshta (strictly within 10-minute total inspection budget)
-// Note: Phase 5 (6.8 GiB / ~7.8 GiB total with OS) is intentionally LAST so Phases 1-4
-// (including Thermal Stress) are 100% completed and saved even if a 4GB card hits OOM at 7GB!
+// Phase order is strictly engineered:
+//   P1 (1.5 GB) -> P2 (3.2 GB) -> P3 Thermal/TGP (2.9 GB, zero spillover so 75W & 50W pull 100% power!)
+//   -> P4 AAA High (4.5 GB, 4GB spills / 6GB fits) -> P5 Next-Gen 7GB (6.8 GB, both spill; LAST in case of OOM!)
 export const RUN_MODES = {
   full: {
     id: 'full',
     label: 'Повний тест (~4:00)',
-    description: 'Усі 5 фаз: 1.5 → 3.2 → 4.6 ГБ + Thermal + екстремальне перевантаження 6.8 ГБ (~7.8 ГБ із ОС).',
+    description: 'Усі 5 фаз: 1.5 → 3.2 ГБ + чистий Thermal 2.9 ГБ + 4.5 ГБ + екстремальний 6.8 ГБ (~7.8 ГБ із ОС).',
     phases: [
       {
         id: 'warmup',
@@ -98,29 +99,29 @@ export const RUN_MODES = {
         targetPools: 9,
         streaming: false,
         scored: true,
-        desc: 'Робочий набір на межі 4 ГБ (із Windows + браузером ≈ 4.2 ГБ).'
+        desc: 'Робочий набір на межі 4 ГБ (із Windows + браузером ≈ 4.1–4.2 ГБ).'
+      },
+      {
+        id: 'p4_thermal',
+        index: 3,
+        name: 'Phase 3: Thermal & TGP Stress (2.9 ГБ)',
+        shortName: 'P3 Thermal',
+        durationSec: 55,
+        targetPools: 8,
+        streaming: false,
+        scored: true,
+        desc: 'Чистий прогрів 75W/50W БЕЗ свопу VRAM — чесна перевірка охолодження та тротлінгу.'
       },
       {
         id: 'p3_high',
-        index: 3,
-        name: 'Phase 3: AAA High + Stream (4.5 ГБ)',
-        shortName: 'P3 AAA High',
+        index: 4,
+        name: 'Phase 4: AAA High + Stream (4.5 ГБ)',
+        shortName: 'P4 AAA High',
         durationSec: 45,
         targetPools: 13,
         streaming: true,
         scored: true,
-        desc: '4GB переповнюється (~5.5 ГБ із ОС), 6GB ще поміщається у GDDR6!'
-      },
-      {
-        id: 'p4_thermal',
-        index: 4,
-        name: 'Phase 4: Thermal & TGP Stress (3.8 ГБ)',
-        shortName: 'P4 Thermal',
-        durationSec: 55,
-        targetPools: 11,
-        streaming: true,
-        scored: true,
-        desc: 'Тривале ігрове навантаження для виявлення перегріву й скидання ватів (до 7GB-стресу).'
+        desc: '4GB переповнюється (~5.5 ГБ із ОС), 6GB ще повністю поміщається у GDDR6!'
       },
       {
         id: 'p5_ultra7g',
@@ -138,7 +139,7 @@ export const RUN_MODES = {
   express: {
     id: 'express',
     label: 'Швидкий тест (~2:10)',
-    description: 'Прискорені фази зі збереженням усіх VRAM-сходинок включно з 6.8 ГБ.',
+    description: 'Прискорені фази зі збереженням чистого Thermal та всіх VRAM-сходинок до 6.8 ГБ.',
     phases: [
       {
         id: 'warmup',
@@ -174,26 +175,26 @@ export const RUN_MODES = {
         desc: 'На межі буфера 4 ГБ.'
       },
       {
-        id: 'p3_high',
+        id: 'p4_thermal',
         index: 3,
-        name: 'Phase 3: AAA High + Stream (4.5 ГБ)',
-        shortName: 'P3 AAA High',
+        name: 'Phase 3: Thermal Stress (2.9 ГБ)',
+        shortName: 'P3 Thermal',
+        durationSec: 25,
+        targetPools: 8,
+        streaming: false,
+        scored: true,
+        desc: 'Чистий прогрів 75W/50W без переповнення пам\'яті.'
+      },
+      {
+        id: 'p3_high',
+        index: 4,
+        name: 'Phase 4: AAA High + Stream (4.5 ГБ)',
+        shortName: 'P4 AAA High',
         durationSec: 25,
         targetPools: 13,
         streaming: true,
         scored: true,
         desc: '4GB свопить через PCIe, 6GB тримає у GDDR6.'
-      },
-      {
-        id: 'p4_thermal',
-        index: 4,
-        name: 'Phase 4: Thermal Stress (3.8 ГБ)',
-        shortName: 'P4 Thermal',
-        durationSec: 25,
-        targetPools: 11,
-        streaming: true,
-        scored: true,
-        desc: 'Перевірка стабільності частот під навантаженням.'
       },
       {
         id: 'p5_ultra7g',

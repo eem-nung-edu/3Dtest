@@ -117,13 +117,15 @@
       </div>
 
       <div class="checklist-note">
-        <strong>Чекліст перед стартом на Новій Пошті:</strong>
-        підключіть рідний блок живлення · увімкніть режим <em>Performance / Найкраща продуктивність</em> · не згортайте вікно під час тесту. У <em>Диспетчері завдань → GPU</em> під час Фази 3 зверніть увагу на графік <em>Спільної пам'яті GPU (Shared)</em>.
+        <strong>Чистота експерименту на Новій Пошті (прибираємо сторонні чинники):</strong>
+        1) рідний БЖ у розетку + режим <em>Performance / Найкраща продуктивність</em>;
+        2) <strong>вікно Інкогніто (1 вкладка)</strong>, закрийте Discord / Steam / GeForce Overlay;
+        3) перевірте в <em>Диспетчері завдань → Пам'ять</em> кількість планок RAM (<strong>1 чи 2 канали</strong> — сильно впливає на своп!), а на вкладці <em>GPU</em> під час Фаз 4–5 дивіться на <em>Спільну пам'ять (Shared)</em>.
       </div>
 
       <div class="smi-helper">
         <div class="smi-head">
-          <strong>Живі MHz, Вати (TGP / Ліміт), °C та VRAM без встановлення програм:</strong>
+          <strong>Живі MHz, Вати (TGP / Ліміт), °C, VRAM та лінія PCIe (Gen4/Gen3 x8/x4):</strong>
           <small>Натисніть кнопку → <code>Win+R</code> → <code>cmd</code> → <code>Ctrl+V</code> → <code>Enter</code></small>
         </div>
         <div class="smi-row">
@@ -132,7 +134,7 @@
             type="text"
             readonly
             class="mono"
-            value="nvidia-smi --query-gpu=name,clocks.gr,power.draw,power.limit,temperature.gpu,memory.used,memory.total,utilization.gpu --format=csv -l 1"
+            value="nvidia-smi --query-gpu=name,clocks.gr,power.draw,power.limit,temperature.gpu,memory.used,memory.total,utilization.gpu,pcie.link.gen.current,pcie.link.width.current --format=csv -l 1"
           />
           <button id="btn-copy-smi" class="btn btn-ghost" type="button">Копіювати nvidia-smi</button>
         </div>
@@ -243,9 +245,9 @@
           <small>Втрата 1% Low при 4.5 ГБ vs 1.5 ГБ (менше = краще)</small>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Thermal Stability (Фаза 4)</span>
+          <span class="kpi-label">Thermal Stability (Фаза 3)</span>
           <strong id="rep-thermal" class="kpi-value mono">—</strong>
-          <small>Останні 15 с проти перших 15 с (норма &gt; 92%)</small>
+          <small>Чистий прогрів 2.9 ГБ без свопу (норма &gt; 92%)</small>
         </div>
       </div>
 

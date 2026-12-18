@@ -328,19 +328,19 @@ export class BenchUI {
     }
     const maxY = Math.min(250, Math.ceil(peak / 20) * 20);
 
-    // Phase background tinting
+    // Phase background tinting (P1 Core, P2 Med, P3 Thermal, P4 4.5GB High, P5 6.8GB Ultra)
     const phaseColors = {
       1: 'rgba(56, 189, 248, 0.08)',
       2: 'rgba(168, 85, 247, 0.08)',
-      3: 'rgba(239, 68, 68, 0.10)',
-      4: 'rgba(245, 158, 11, 0.08)',
+      3: 'rgba(245, 158, 11, 0.08)',
+      4: 'rgba(239, 68, 68, 0.10)',
       5: 'rgba(236, 72, 153, 0.12)'
     };
     const phaseLineColors = {
       1: '#38bdf8',
       2: '#a855f7',
-      3: '#ef4444',
-      4: '#f59e0b',
+      3: '#f59e0b',
+      4: '#ef4444',
       5: '#ec4899'
     };
 

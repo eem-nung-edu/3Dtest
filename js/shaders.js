@@ -400,7 +400,7 @@ void main() {
   float radius = clamp(-P.z * 0.07, 0.5, 2.4);
   int count = max(uSsaoSamples, 8);
   float occ = 0.0;
-  for (int i = 0; i < 24; i++) {
+  for (int i = 0; i < 32; i++) {
     if (i >= count) break;
     float fi = (float(i) + 0.5) / float(count);
     float rr = sqrt(fi);
@@ -446,7 +446,7 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // 7. DEFERRED LIGHTING (full screen): sun + 3-cascade CSM 16-tap PCF with cascade blending,
-//    32 point lights (GGX), procedural IBL with SSAO, emissive, foliage transmission, fog, sky.
+//    up to 64 point lights (34 m range), SSGI bounce, (GGX), procedural IBL with SSAO, emissive, foliage transmission, fog, sky.
 // ---------------------------------------------------------------------------
 export const LIGHTING_FRAG = /* glsl */ `
 precision highp float;
@@ -468,8 +468,9 @@ uniform vec3 uCamPos;
 uniform vec3 uCamForward;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
-uniform vec3 uPointPos[32];
-uniform vec3 uPointColor[32];
+uniform vec3 uPointPos[64];
+uniform vec3 uPointColor[64];
+uniform sampler2D uGiTex;
 uniform int uLightCount;
 
 in vec2 vUv;
@@ -593,14 +594,14 @@ void main() {
     Lo += albedo * uSunColor * shadow * sss;
   }
 
-  for (int i = 0; i < 32; i++) {
+  for (int i = 0; i < 64; i++) {
     if (i >= uLightCount) break;
     vec3 toL = uPointPos[i] - P;
     float dist2 = dot(toL, toL);
-    if (dist2 < 784.0) {
+    if (dist2 < 1156.0) { // 34 m clustered-light range
       float dist = sqrt(dist2);
       float atten = 1.0 / (1.0 + 0.045 * dist + 0.018 * dist2);
-      float smoothCut = clamp(1.0 - dist / 28.0, 0.0, 1.0);
+      float smoothCut = clamp(1.0 - dist / 34.0, 0.0, 1.0);
       Lo += evalPBR(N, V, toL / dist, uPointColor[i] * (atten * smoothCut * smoothCut), albedo, rough, metal, F0);
     }
   }
@@ -610,12 +611,85 @@ void main() {
   vec3 Fibl = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
   vec3 kD = (1.0 - Fibl) * (1.0 - metal);
   vec3 ambient = (proceduralIBL(N, 0.95) * albedo * kD * 0.42
-               + proceduralIBL(R, rough) * Fibl * mix(0.75, 0.15, rough)) * mix(0.32, 1.0, ao);
+               + proceduralIBL(R, rough) * Fibl * mix(0.75, 0.15, rough)) * mix(0.32, 1.0, ao)
+               + textureLod(uGiTex, vUv, 0.0).rgb * albedo * kD * 0.6; // screen-space GI (diffuse bounce)
 
   vec3 color = ambient + Lo + vec3(1.2, 2.4, 3.8) * gm.z;
   float fogF = 1.0 - exp(-max(viewDepth, 0.0) * 0.0052);
   color = mix(color, vec3(0.24, 0.28, 0.36), clamp(fogF, 0.0, 0.72));
   outColor = vec4(color, 1.0);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 6B. HALF-RES SCREEN-SPACE GLOBAL ILLUMINATION (like Lumen-style screen traces in UE5 games):
+//     cosine-hemisphere rays marched in screen space; hits fetch last frame's resolved HDR
+//     (reprojected with the velocity buffer) as one diffuse bounce.
+// ---------------------------------------------------------------------------
+export const SSGI_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uDepthTex;
+uniform sampler2D uNormalTex;
+uniform sampler2D uMotionTex;
+uniform sampler2D uPrevColorTex;
+uniform mat4 uInvProj;
+uniform mat4 uProj;
+uniform mat4 uViewMat;
+uniform int uGiRays;
+uniform int uGiSteps;
+uniform float uHistValid;
+
+in vec2 vUv;
+out vec4 outColor;
+
+${IGN}
+
+vec3 reconstructViewPos(vec2 uv, float depth) {
+  vec4 vp = uInvProj * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+  return vp.xyz / vp.w;
+}
+
+void main() {
+  float depth = textureLod(uDepthTex, vUv, 0.0).r;
+  if (depth >= 0.99999 || uHistValid < 0.5) {
+    outColor = vec4(0.0);
+    return;
+  }
+  vec3 P = reconstructViewPos(vUv, depth);
+  vec3 N = normalize(mat3(uViewMat) * textureLod(uNormalTex, vUv, 0.0).xyz);
+  vec3 T = normalize(abs(N.z) < 0.9 ? cross(N, vec3(0.0, 0.0, 1.0)) : cross(N, vec3(1.0, 0.0, 0.0)));
+  vec3 B = cross(N, T);
+  float j = ign(gl_FragCoord.xy);
+  int rays = max(uGiRays, 1);
+  int steps = max(uGiSteps, 2);
+  float maxDist = clamp(-P.z * 0.25, 1.0, 6.0);
+  vec3 sum = vec3(0.0);
+
+  for (int r = 0; r < 16; r++) {
+    if (r >= rays) break;
+    float u1 = fract((float(r) + j) * 0.61803399);
+    float u2 = (float(r) + 0.5) / float(rays);
+    float phi = 6.2831853 * u1;
+    float sr = sqrt(u2);
+    vec3 dir = T * (cos(phi) * sr) + B * (sin(phi) * sr) + N * sqrt(1.0 - u2);
+    for (int s = 0; s < 12; s++) {
+      if (s >= steps) break;
+      vec3 q = P + dir * (maxDist * (float(s) + 0.5 + 0.5 * j) / float(steps));
+      vec4 clip = uProj * vec4(q, 1.0);
+      if (clip.w <= 0.001) break;
+      vec2 suv = (clip.xy / clip.w) * 0.5 + 0.5;
+      if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) break;
+      vec3 sp = reconstructViewPos(suv, textureLod(uDepthTex, suv, 0.0).r);
+      float dz = sp.z - q.z;
+      if (dz > 0.05 && dz < 1.5) {
+        vec2 prevUv = suv - textureLod(uMotionTex, suv, 0.0).xy;
+        sum += textureLod(uPrevColorTex, prevUv, 0.0).rgb;
+        break;
+      }
+    }
+  }
+  outColor = vec4(sum / float(rays), 1.0);
 }
 `;
 
@@ -656,7 +730,7 @@ void main() {
   int steps = max(uVolSteps, 12);
   float stepLen = maxDist / float(steps);
   float scatter = 0.0;
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < 128; i++) {
     if (i >= steps) break;
     vec3 p = uCamPos + rayDir * ((float(i) + jitter) * stepLen);
     vec4 lp = uLightMatrix1 * vec4(p, 1.0);
@@ -719,7 +793,7 @@ void main() {
   vec3 hitColor = vec3(0.0);
   float hitAlpha = 0.0;
 
-  for (int i = 0; i < 48; i++) {
+  for (int i = 0; i < 64; i++) {
     if (i >= steps) break;
     vec4 clip = uProj * vec4(curPos, 1.0);
     if (clip.w <= 0.001) break;

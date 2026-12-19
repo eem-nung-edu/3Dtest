@@ -13,8 +13,8 @@
  */
 
 import * as THREE from 'three';
-import { UNIT_TEX_SIZE, UNIT_LAYERS, BAKE_LAYERS_PER_FRAME, UNIT_MB } from './config.js?v=3.0.0';
-import { FULLSCREEN_VERT, BAKER_FRAG } from './shaders.js?v=3.0.0';
+import { UNIT_TEX_SIZE, UNIT_LAYERS, BAKE_LAYERS_PER_FRAME, UNIT_MB } from './config.js?v=3.1.0';
+import { FULLSCREEN_VERT, BAKER_FRAG } from './shaders.js?v=3.1.0';
 
 export class VramPoolManager {
   constructor(renderer) {

@@ -14,7 +14,7 @@
  * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size).
  */
 
-export const BENCH_VERSION = '3.0.0';
+export const BENCH_VERSION = '3.1.0';
 export const COMPARE_PREFIX = 'NB3:';
 
 export const RENDER_WIDTH = 1920;
@@ -23,28 +23,34 @@ export const HALF_WIDTH = 960;
 export const HALF_HEIGHT = 540;
 
 // Shading workload presets. Both laptops MUST use the same preset (compare warns otherwise).
-// Shader loop limits: pomSteps <= 16, lights <= 32, volSteps <= 64, ssaoSamples <= 24,
-// ssrSteps <= 48, mbSamples <= 16.
+// Shader loop limits: pomSteps <= 16, lights <= 64, volSteps <= 128, ssaoSamples <= 32,
+// ssrSteps <= 64, mbSamples <= 16, giRays <= 16, giSteps <= 12.
+// Calibration (v3.1): "game" targets 50-60 FPS on RTX 3050 Laptop 75 W at 1080p (YouTube
+// reviews of modern AAA games at High without DLSS); v3.0 ran 128 FPS (7.8 ms) — too light.
 export const LOAD_PRESETS = {
   game: {
     id: 'game',
-    label: 'Ігровий 1080p High (клас RTX 3050 / 4050)',
-    pomSteps: 12,
-    lights: 32,
-    volSteps: 48,
-    ssaoSamples: 16,
-    ssrSteps: 32,
-    mbSamples: 12
+    label: 'Ігровий 1080p High без DLSS (RTX 3050 75 Вт ≈ 50–60 FPS)',
+    pomSteps: 16,
+    lights: 64,
+    volSteps: 64,
+    ssaoSamples: 24,
+    ssrSteps: 48,
+    mbSamples: 12,
+    giRays: 12,
+    giSteps: 8
   },
   extreme: {
     id: 'extreme',
     label: 'Extreme 1080p (RTX 3060 / 4060+)',
     pomSteps: 16,
-    lights: 32,
-    volSteps: 64,
-    ssaoSamples: 24,
-    ssrSteps: 48,
-    mbSamples: 16
+    lights: 64,
+    volSteps: 96,
+    ssaoSamples: 32,
+    ssrSteps: 64,
+    mbSamples: 16,
+    giRays: 16,
+    giSteps: 12
   }
 };
 export const DEFAULT_PRESET = 'game';
@@ -63,7 +69,8 @@ export const TEX_PER_MATERIAL = 4;
 export const MATERIAL_SLOTS = SECTORS * TEX_PER_MATERIAL;
 
 // G-buffer (8+8+8 B/px + depth) 33 MB, HDR 17, SSAO 25, SSR 17, vol 4, TAA 33, motion blur 17,
-// bloom 11, LDR + present 17, 3x CSM depth + R8 colour 60, canvas ~16, geometry ~12 ≈ 300 MiB
+// bloom 11, LDR + present 17, 3x CSM depth + R8 colour 60, SSGI 4, canvas ~16, geometry ~30
+// ≈ 300 MiB
 export const BASE_RT_MB = 300;
 
 // Streaming: cold reserve (recently used, not referenced now) + streaming rate
@@ -112,6 +119,11 @@ export const KNEE_LOW_RATIO = 0.7;
 export const KNEE_STUTTER_PCT = 1.0;
 // "Modern game" score = mean of these ladder steps (present in both run modes)
 export const MODERN_STEPS_GB = [4.5, 5.5];
+// Static-level phase (no streaming) uses the same working set as this ladder step
+export const STATIC_GB = 4.5;
+// A degraded step counts as "temporary" stutter when its second half recovers to this share
+// of the reference 1% Low (by time)
+export const RECOVER_RATIO = 0.85;
 
 // Game-like CPU load (laptops share power/cooling between CPU and GPU — Dynamic Boost)
 export const CPU_LOAD_WORKERS = 4;
@@ -126,7 +138,7 @@ export function workingSetMB(units) {
   return Math.round(BASE_RT_MB + units * UNIT_MB);
 }
 
-function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, stepSettle, stepSec }) {
+function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, stepSettle, stepSec, staticSec }) {
   const list = [
     {
       id: 'warmup',
@@ -164,6 +176,20 @@ function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, step
       desc: `Робочий набір кадру ${gb.toFixed(1)} ГБ + підвантаження ${STREAM_MB_PER_SEC} МБ/с. Де плавність обвалиться — там закінчується відеопам'ять.`
     });
   }
+  // Same working set as the ladder step STATIC_GB, but without streaming (a level that does not
+  // change after loading): answers "are the stutters only texture loading, or permanent?"
+  list.push({
+    id: `st${Math.round(STATIC_GB * 10)}`,
+    kind: 'static',
+    stream: false,
+    name: `Статичний рівень: кадр ${STATIC_GB.toFixed(1)} ГБ без підвантаження`,
+    shortName: `${STATIC_GB.toFixed(1)} ГБ статич.`,
+    settleSec: 3,
+    measureSec: staticSec,
+    hotGB: STATIC_GB,
+    scored: true,
+    desc: `Ті самі ${STATIC_GB.toFixed(1)} ГБ, але текстури не змінюються (рівень уже завантажено): фризи зникають чи лишаються?`
+  });
   list.push({
     id: 'p5_repeat',
     kind: 'repeat',
@@ -184,8 +210,8 @@ function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, step
 export const RUN_MODES = {
   full: {
     id: 'full',
-    label: 'Повний тест (~2:30)',
-    description: 'Прогрів + база + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + повтор бази.',
+    label: 'Повний тест (~2:40)',
+    description: 'Прогрів + база + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + статичний рівень 4.5 ГБ + повтор бази.',
     phases: buildPhases({
       warmupSec: 12,
       baseSec: 24,
@@ -193,13 +219,14 @@ export const RUN_MODES = {
       repeatSettle: 3,
       steps: [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0],
       stepSettle: 2,
-      stepSec: 8
+      stepSec: 8,
+      staticSec: 9
     })
   },
   express: {
     id: 'express',
-    label: 'Швидкий тест (~1:30)',
-    description: 'Прогрів + база + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + повтор бази.',
+    label: 'Швидкий тест (~1:40)',
+    description: 'Прогрів + база + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + статичний рівень 4.5 ГБ + повтор бази.',
     phases: buildPhases({
       warmupSec: 8,
       baseSec: 16,
@@ -207,7 +234,8 @@ export const RUN_MODES = {
       repeatSettle: 2.5,
       steps: [2.5, 3.5, 4.5, 5.5],
       stepSettle: 2,
-      stepSec: 7
+      stepSec: 7,
+      staticSec: 8
     })
   }
 };

@@ -4,8 +4,8 @@
  * sparkline draws at 10 Hz onto a tiny dedicated 2D canvas (3 batched paths).
  */
 
-import { decodeCompareCode } from './metrics.js?v=3.0.0';
-import { TIE_THRESHOLD_PCT, KNEE_TIE_GB, BENCH_VERSION, DEFAULT_PRESET } from './config.js?v=3.0.0';
+import { decodeCompareCode } from './metrics.js?v=3.1.0';
+import { TIE_THRESHOLD_PCT, KNEE_TIE_GB, BENCH_VERSION, DEFAULT_PRESET } from './config.js?v=3.1.0';
 
 const PRESET_NAMES = { game: 'Ігровий High', extreme: 'Extreme' };
 
@@ -272,6 +272,7 @@ export class BenchUI {
         fmt(p.avgFps),
         fmt(p.low1TimeFps),
         fmt(p.low1Fps),
+        `${fmt(p.low1First)} / ${fmt(p.low1Second)}`,
         `${fmt(p.stutterPct)}%`,
         Number.isFinite(p.avgMs) && p.avgMs > 0 ? `${p.avgMs.toFixed(1)} ms` : 'n/a',
         p.busyPct != null ? `${p.busyPct.toFixed(0)}%` : 'n/a',
@@ -280,9 +281,9 @@ export class BenchUI {
       cells.forEach((val, idx) => {
         const td = document.createElement('td');
         td.textContent = val;
-        if (idx === 5) td.className = p.stutterPct >= 3 ? 'text-danger' : p.stutterPct >= 1 ? 'text-warn' : '';
-        if (idx === 7 && p.busyPct != null && p.busyPct < 90) td.className = 'text-warn';
-        if (idx === 0 && p.kind === 'step' && p.smooth === false) td.className = 'text-danger';
+        if (idx === 6) td.className = p.stutterPct >= 3 ? 'text-danger' : p.stutterPct >= 1 ? 'text-warn' : '';
+        if (idx === 8 && p.busyPct != null && p.busyPct < 90) td.className = 'text-warn';
+        if (idx === 0 && (p.kind === 'step' || p.kind === 'static') && p.smooth === false) td.className = 'text-danger';
         tr.appendChild(td);
       });
       rows.appendChild(tr);

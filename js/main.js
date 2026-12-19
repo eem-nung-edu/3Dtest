@@ -26,13 +26,13 @@ import {
   MATERIAL_SLOTS,
   unitsForWorkingSetGB,
   workingSetMB
-} from './config.js?v=3.0.0';
-import { runPreflight } from './preflight.js?v=3.0.0';
-import { VramPoolManager, TextureStreamer } from './vram-pool.js?v=3.0.0';
-import { BenchmarkScene } from './scene-builder.js?v=3.0.0';
-import { RenderPipeline } from './render-pipeline.js?v=3.0.0';
-import { GpuTimerRing, MetricsRecorder, PassProfiler } from './metrics.js?v=3.0.0';
-import { BenchUI } from './ui.js?v=3.0.0';
+} from './config.js?v=3.1.0';
+import { runPreflight } from './preflight.js?v=3.1.0';
+import { VramPoolManager, TextureStreamer } from './vram-pool.js?v=3.1.0';
+import { BenchmarkScene } from './scene-builder.js?v=3.1.0';
+import { RenderPipeline } from './render-pipeline.js?v=3.1.0';
+import { GpuTimerRing, MetricsRecorder, PassProfiler } from './metrics.js?v=3.1.0';
+import { BenchUI } from './ui.js?v=3.1.0';
 
 const STREAM_INTERVAL_SEC = UNIT_MB / STREAM_MB_PER_SEC; // one 42.7 MB unit every ~0.33 s
 const CALIBRATE_FIRST_SEC = 2.5; // warm-up: first K estimate from the rolling GPU time
@@ -48,12 +48,22 @@ class CpuLoad {
     this.stop();
     for (let i = 0; i < count; i++) {
       try {
-        const w = new Worker(new URL('./cpu-load.worker.js?v=3.0.0', import.meta.url));
+        const w = new Worker(new URL('./cpu-load.worker.js?v=3.1.0', import.meta.url));
         w.postMessage({ cmd: 'start', busyMs: CPU_LOAD_BUSY_MS });
         this.workers.push(w);
       } catch {
         break; // workers blocked (e.g. file://) -> run without CPU load, report says so
       }
+    }
+    return this.workers.length;
+  }
+
+  /** Stops workers above `count`; returns the remaining number. */
+  reduceTo(count) {
+    while (this.workers.length > Math.max(0, count)) {
+      const w = this.workers.pop();
+      w.postMessage({ cmd: 'stop' });
+      w.terminate();
     }
     return this.workers.length;
   }
@@ -214,7 +224,9 @@ class NovaBenchApp {
       calWallMs: 0,
       rafWallSum: 0,
       rafWallCount: 0,
-      cpuWorkers: cpuCount > 0 ? this.cpuLoad.start(cpuCount) : 0
+      cpuWorkers: cpuCount > 0 ? this.cpuLoad.start(cpuCount) : 0,
+      cpuWanted: cpuCount,
+      cpuReduced: false
     };
 
     await this._enterPhase(0);
@@ -293,6 +305,14 @@ class NovaBenchApp {
     } else {
       const busy = run.calWallMs > 0 ? run.calGpuMs / run.calWallMs : 1;
       if (busy < TARGET_GPU_BUSY && run.K < MAX_FRAMES_PER_RAF) run.K++;
+      // Still starved after a K increase: the simulated game threads take CPU time from the
+      // browser's own render / GPU threads (a real game never starves its render thread).
+      // Drop one load thread at a time; the report says so.
+      if (busy < 0.9 && run.calStage >= 2 && run.cpuWorkers > 1) {
+        run.cpuWorkers = this.cpuLoad.reduceTo(run.cpuWorkers - 1);
+        run.cpuReduced = true;
+      }
+      run.calStage++;
     }
     run.calGpuMs = 0;
     run.calWallMs = 0;
@@ -328,9 +348,9 @@ class NovaBenchApp {
       // Camera stands at the path start while settling: equal windows = identical frames
       this.benchScene.update(Math.max(0, t - phase.settleSec));
 
-      // Texture streaming (one unit out, one in)
+      // Texture streaming (one unit out, one in); static-level phases keep their textures
       let swapped = false;
-      while (t >= run.nextSwapSec) {
+      while (phase.stream !== false && t >= run.nextSwapSec) {
         run.nextSwapSec += STREAM_INTERVAL_SEC;
         swapped = this.streamer.rotate() || swapped;
       }
@@ -438,6 +458,7 @@ class NovaBenchApp {
       modeId: run ? run.modeId : 'full',
       presetId: run ? run.presetId : DEFAULT_PRESET,
       cpuWorkers: run ? run.cpuWorkers : 0,
+      cpuWanted: run ? run.cpuWanted : 0,
       framesPerRaf: run ? run.K : 1,
       preflight: this.preflight,
       gpuTimer: this.gpuTimer

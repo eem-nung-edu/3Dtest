@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>NovaBench 3D — Ігровий GPU &amp; VRAM Бенчмарк (Three.js r186)</title>
-  <link rel="stylesheet" href="./style.css?v=3.0.0" />
+  <link rel="stylesheet" href="./style.css?v=3.1.0" />
   <script type="importmap">
     {
       "imports": {
@@ -91,7 +91,7 @@
           <label class="field">
             <span>Профіль графічного навантаження</span>
             <select id="select-load-preset">
-              <option value="game" selected>Ігровий 1080p High (RTX 3050 / 4050 — рекомендовано)</option>
+              <option value="game" selected>Ігровий 1080p High без DLSS (RTX 3050 75 Вт ≈ 50–60 FPS — рекомендовано)</option>
               <option value="extreme">Extreme 1080p (для RTX 3060 / 4060+)</option>
             </select>
           </label>
@@ -129,7 +129,7 @@
         3) якщо в BIOS/утиліті є MUX (<em>dGPU only / Ultimate</em>) — однакове положення на обох;
         4) Chrome або Edge однієї версії, <strong>вікно Інкогніто (1 вкладка)</strong>, закриті Discord / Steam / оверлеї; однаковий режим і профіль тесту;
         5) <em>Диспетчер завдань → Продуктивність → Пам'ять</em>: кількість слотів (1 чи 2 канали — впливає на кроки драбини понад VRAM); на вкладці GPU під час драбини дивіться, коли починає рости <em>Спільна пам'ять GPU</em>;
-        6) не згортайте вкладку під час тесту; тест сам рендерить кілька кадрів на оновлення екрана, тож частота екрана (60/144 Гц) на результат не впливає;
+        6) якщо у фірмовій утиліті є «пріоритет ігрової програми / CPU для гри» (OMEN Gaming Hub, Armoury Crate…) — увімкніть однаково на обох; у звіті «GPU зайнята» має бути ≥ 90%. Не згортайте вкладку під час тесту; тест сам рендерить кілька кадрів на оновлення екрана, тож частота екрана (60/144 Гц) на результат не впливає;
         7) різниця менше 5% (для VRAM — менше 0.5 ГБ) = нічия; якщо є час — повторіть швидкий режим.
       </div>
 
@@ -279,6 +279,7 @@
               <th>FPS</th>
               <th>1% Low (час)</th>
               <th>1% Low (кадри)</th>
+              <th>1% Low 1-ша / 2-га пол.</th>
               <th>Фризи, % часу</th>
               <th>Кадр, ms</th>
               <th>GPU зайнята</th>
@@ -315,6 +316,6 @@
     <div id="compare-result"></div>
   </dialog>
 
-  <script type="module" src="./js/main.js?v=3.0.0"></script>
+  <script type="module" src="./js/main.js?v=3.1.0"></script>
 </body>
 </html>

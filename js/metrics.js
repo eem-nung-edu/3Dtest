@@ -26,8 +26,9 @@ import {
   KNEE_SCORE_RATIO,
   KNEE_LOW_RATIO,
   KNEE_STUTTER_PCT,
-  MODERN_STEPS_GB
-} from './config.js?v=3.0.0';
+  MODERN_STEPS_GB,
+  RECOVER_RATIO
+} from './config.js?v=3.1.0';
 
 const QUERY_RING = 64; // >= MAX_FRAMES_PER_RAF x frames of GPU latency
 
@@ -152,8 +153,8 @@ export class GpuTimerRing {
   }
 }
 
-export const PASS_NAMES = ['shadow', 'prepass', 'gbuffer', 'ssao', 'lighting', 'vol', 'ssr', 'taa', 'mblur', 'bloom', 'post'];
-const PASS_LABELS = ['тіні', 'pre-pass', 'G-buffer', 'SSAO', 'освітлення', "об'єм. світло", 'SSR', 'TAA', 'motion blur', 'bloom', 'тонмап+FXAA'];
+export const PASS_NAMES = ['shadow', 'prepass', 'gbuffer', 'ssao', 'gi', 'lighting', 'vol', 'ssr', 'taa', 'mblur', 'bloom', 'post'];
+const PASS_LABELS = ['тіні', 'pre-pass', 'G-buffer', 'SSAO', 'GI', 'освітлення', "об'єм. світло", 'SSR', 'TAA', 'motion blur', 'bloom', 'тонмап+FXAA'];
 const MAX_PENDING_PROFILES = 3;
 
 /**
@@ -364,6 +365,25 @@ function seriesStats(buf, n, scratch) {
   };
 }
 
+/** 1% Low by time of buf[start..end) — used for first/second half of a phase. */
+function low1TimeRange(buf, start, end, scratch) {
+  const n = end - start;
+  if (n < 20) return NaN;
+  const s = scratch.subarray(0, n);
+  s.set(buf.subarray(start, end));
+  s.sort();
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += s[i];
+  const target = sum * 0.01;
+  let acc = 0;
+  let c = 0;
+  for (let i = n - 1; i >= 0 && acc < target; i--) {
+    acc += s[i];
+    c++;
+  }
+  return (1000 * c) / acc;
+}
+
 const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
 
@@ -524,6 +544,10 @@ export class MetricsRecorder {
     }
 
     const st = seriesStats(useGpu ? this.gpuBuf : this.wallEqBuf, n, this.sortScratch);
+    // Temporary (loading right after the step starts) vs permanent stutter
+    const half = Math.floor(n / 2);
+    const low1First = low1TimeRange(useGpu ? this.gpuBuf : this.wallEqBuf, 0, half, this.sortScratch);
+    const low1Second = low1TimeRange(useGpu ? this.gpuBuf : this.wallEqBuf, half, n, this.sortScratch);
 
     // Stalls: display-refresh gaps far above the typical one (outside the GPU timer)
     let stalls = 0;
@@ -572,6 +596,8 @@ export class MetricsRecorder {
       low1Fps: st.low1Fps,
       low01Fps: st.low01Fps,
       low1TimeFps: st.low1TimeFps,
+      low1First,
+      low1Second,
       stutterPct: st.stutterPct,
       stutterFrames: st.stutterFrames,
       beyondPct: st.beyondPct,
@@ -592,7 +618,7 @@ export class MetricsRecorder {
    *  - kneeGB      = largest per-frame working set that is still smooth
    *  Phase score = (0.5 x Avg + 0.5 x 1% Low by time) x stutter/stall multiplier.
    */
-  buildFinalReport({ laptopLabel, modeId, presetId, cpuWorkers, preflight, gpuTimer, framesPerRaf }) {
+  buildFinalReport({ laptopLabel, modeId, presetId, cpuWorkers, cpuWanted = 0, preflight, gpuTimer, framesPerRaf }) {
     const ok = (p) => Boolean(p && p.frames >= 5 && p.score > 0 && !p.abortedReason);
     const byId = Object.fromEntries(this.phaseResults.map((p) => [p.id, p]));
     const p1 = byId.p1_base;
@@ -641,7 +667,10 @@ export class MetricsRecorder {
       diagnosis.push({ level: 'warn', text: 'GPU-таймер пропустив понад половину кадрів у якійсь фазі (часті зміни частот / драйвер). Точність 1% Low знижена.' });
     }
     if (minBusyPct != null && minBusyPct < 90) {
-      diagnosis.push({ level: 'warn', text: `GPU була завантажена лише на ${minBusyPct.toFixed(0)}% у якійсь фазі (обмежує CPU / драйвер / браузер). Для слабшої за потужністю карти результат може бути завищено.` });
+      const glHint = /OpenGL/i.test(preflight?.rendererStr || '')
+        ? ' Бекенд OpenGL (Linux / нестандартний Chrome): браузер не накладає кадри, GPU простоює між оновленнями екрана. На Windows (D3D11) цього немає — порівнюйте ноутбуки лише на Windows.'
+        : '';
+      diagnosis.push({ level: 'warn', text: `GPU була завантажена лише на ${minBusyPct.toFixed(0)}% у якійсь фазі (обмежує CPU / драйвер / браузер). Для слабшої за потужністю карти результат може бути завищено.${glHint}` });
     } else if (minBusyPct != null) {
       diagnosis.push({ level: 'ok', text: `Рендер поза екраном: ${framesPerRaf} кадр(и) на оновлення ${refreshHz} Гц, GPU завантажена ≥ ${minBusyPct.toFixed(0)}% — VSync не обмежував, ліміт потужності задіяно повністю.` });
     }
@@ -664,6 +693,34 @@ export class MetricsRecorder {
     } else if (steps.length) {
       diagnosis.push({ level: 'warn', text: 'Драбину VRAM не вдалося оцінити (перший крок не виміряно або перервано).' });
     }
+    // Temporary vs permanent: did the degraded steps recover in their second half?
+    const degraded = steps.filter((s) => s.smooth === false && Number.isFinite(s.low1Second));
+    if (degraded.length && ref) {
+      const recovered = degraded.filter((s) => s.low1Second >= RECOVER_RATIO * ref.low1TimeFps);
+      diagnosis.push(recovered.length === degraded.length
+        ? { level: 'ok', text: `Просідання на кроках понад VRAM тимчасові: у другій половині кожного кроку 1% Low повертається (≥ ${Math.round(RECOVER_RATIO * 100)}% від норми) — це довантаження текстур після зміни набору.` }
+        : { level: 'warn', text: `Просідання на кроках понад VRAM постійні: у другій половині кроків ${degraded.filter((s) => !recovered.includes(s)).map((s) => s.hotGB.toFixed(1)).join(', ')} ГБ 1% Low не відновлюється — поки гра підвантажує нові текстури, фризи йдуть весь час.` });
+    }
+    // Static level (no streaming) vs the same working set with streaming
+    const stat = this.phaseResults.find((p) => p.kind === 'static');
+    const twin = stat && steps.find((s) => Math.abs(s.hotGB - stat.hotGB) < 0.01);
+    if (ok(stat) && ref) {
+      const relLow = stat.low1TimeFps / ref.low1TimeFps;
+      const relFps = stat.avgFps / ref.avgFps;
+      const smoothStatic = relLow >= KNEE_LOW_RATIO && stat.stutterPct < KNEE_STUTTER_PCT;
+      const twinTxt = ok(twin) ? ` (з підвантаженням: FPS ${twin.avgFps.toFixed(1)}, 1% Low ${twin.low1TimeFps.toFixed(1)})` : '';
+      stat.smooth = smoothStatic;
+      diagnosis.push({
+        level: smoothStatic ? (relFps >= 0.93 ? 'ok' : 'warn') : 'danger',
+        text: `Статичний рівень ${stat.hotGB.toFixed(1)} ГБ без підвантаження: FPS ${stat.avgFps.toFixed(1)} (${((relFps - 1) * 100).toFixed(0)}% від кроку ${ref.hotGB.toFixed(1)} ГБ), ` +
+          `1% Low ${stat.low1TimeFps.toFixed(1)}${twinTxt}. ` +
+          (smoothStatic
+            ? (relFps >= 0.93
+              ? 'Коли рівень завантажено й текстури не міняються — плавно: фризи дає лише довантаження (поворот камери, нова зона).'
+              : 'Без фризів, але частина текстур читається через PCIe — FPS нижчий постійно.')
+            : 'Фризи лишаються навіть без підвантаження — відеопам\'яті не вистачає на сам кадр.')
+      });
+    }
     if (stabilityPct != null) {
       diagnosis.push(stabilityPct < 93
         ? { level: 'warn', text: `Наприкінці тесту швидкість ${stabilityPct.toFixed(1)}% від початкової — нагрів або ліміт потужності. Перевірте частоти/температуру в nvidia-smi / FurMark.` }
@@ -679,6 +736,9 @@ export class MetricsRecorder {
     }
     if (this.phaseResults.some((p) => p.overflow)) {
       diagnosis.push({ level: 'warn', text: 'Буфер кадрів переповнився (дуже високий FPS) — для цієї GPU оберіть профіль Extreme.' });
+    }
+    if (cpuWorkers && cpuWanted > cpuWorkers) {
+      diagnosis.push({ level: 'warn', text: `Імітацію CPU зменшено з ${cpuWanted} до ${cpuWorkers} потоків: вони відбирали час у потоків браузера, що подають кадри на GPU. Увімкніть у фірмовій утиліті (OMEN Gaming Hub / Armoury Crate тощо) пріоритет ігрової програми або закрийте фонові програми — і однаково на обох ноутбуках.` });
     }
     if (!cpuWorkers) {
       diagnosis.push({ level: 'warn', text: 'Імітацію навантаження CPU вимкнено — на ноутбуці з Dynamic Boost GPU отримала більше ват, ніж у реальній грі.' });
@@ -712,6 +772,7 @@ export class MetricsRecorder {
         skipped: gpuTimer?.skipped || 0
       },
       phases: this.phaseResults,
+      timeline: this.timeline.map((t) => [t.phaseIndex, r2(t.avgMs), r2(t.maxMs)]), // [phase, avg, max] ms
       diagnosis
     };
     report.compareCode = encodeCompareCode(report);

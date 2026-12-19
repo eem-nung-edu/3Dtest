@@ -4,9 +4,9 @@
  * Per frame (all offscreen, 1920x1080):
  *  0. 3-cascade shadow maps (3 x 2048² depth, texel-snapped)
  *  1. Depth pre-pass  2. G-buffer (MRT: albedo RGBA8, normal+rough RGBA16F, velocity RGBA16F)
- *  3. SSAO + bilateral blur  4. Deferred lighting (sun/CSM, 32 lights, IBL, sky) -> HDR
- *  5. Half-res volumetrics  6. SSR  7. TAA (velocity)  8. Motion blur  9. Bloom pyramid
- * 10. Composite + ACES -> LDR, FXAA -> present target.
+ *  3. SSAO + bilateral blur  4. Half-res SSGI  5. Deferred lighting (sun/CSM, 64 lights, IBL,
+ *  GI, sky) -> HDR  6. Half-res volumetrics  7. SSR  8. TAA  9. Motion blur  10. Bloom
+ * 11. Composite + ACES -> LDR, FXAA -> present target.
  * present() copies the present target to the canvas once per display refresh (not timed),
  * so K frames can be rendered per refresh without VSync idling the GPU.
  * Zero per-frame heap allocations.
@@ -22,11 +22,12 @@ import {
   CSM_SPLITS,
   LOAD_PRESETS,
   DEFAULT_PRESET
-} from './config.js?v=3.0.0';
+} from './config.js?v=3.1.0';
 import {
   FULLSCREEN_VERT,
   SSAO_FRAG,
   SSAO_BLUR_FRAG,
+  SSGI_FRAG,
   LIGHTING_FRAG,
   VOLUMETRIC_FRAG,
   SSR_FRAG,
@@ -37,7 +38,7 @@ import {
   TONEMAP_FRAG,
   FXAA_FRAG,
   COPY_FRAG
-} from './shaders.js?v=3.0.0';
+} from './shaders.js?v=3.1.0';
 
 const W = RENDER_WIDTH;
 const H = RENDER_HEIGHT;
@@ -151,6 +152,7 @@ export class RenderPipeline {
     this.ssaoBlurH = colorTarget(W, H, ao);
     this.ssaoBlurV = colorTarget(W, H, ao);
     this.volTarget = colorTarget(HALF_WIDTH, HALF_HEIGHT);
+    this.giTarget = colorTarget(HALF_WIDTH, HALF_HEIGHT);
     this.ssrTarget = colorTarget(W, H);
     this.taaTargets = [colorTarget(W, H), colorTarget(W, H)];
     this.mbTarget = colorTarget(W, H);
@@ -189,12 +191,26 @@ export class RenderPipeline {
       uDir: { value: new THREE.Vector2() }
     });
 
+    this.giMat = fsMaterial(SSGI_FRAG, {
+      uDepthTex: { value: this.depthTex },
+      uNormalTex: { value: this.gNormal },
+      uMotionTex: { value: this.gMotion },
+      uPrevColorTex: { value: null },
+      uInvProj: this.ssaoMat.uniforms.uInvProj,
+      uProj: this.ssaoMat.uniforms.uProj,
+      uViewMat: this.ssaoMat.uniforms.uViewMat,
+      uGiRays: { value: 12 },
+      uGiSteps: { value: 8 },
+      uHistValid: { value: 0.0 }
+    });
+
     this.lightingMat = fsMaterial(LIGHTING_FRAG, {
       uDepthTex: { value: this.depthTex },
       uAlbedoTex: { value: this.gAlbedo },
       uNormalTex: { value: this.gNormal },
       uMotionTex: { value: this.gMotion },
       uAoTex: { value: this.ssaoBlurV.texture },
+      uGiTex: { value: this.giTarget.texture },
       uShadowMap0: { value: this.csmTargets[0].depthTexture },
       uShadowMap1: { value: this.csmTargets[1].depthTexture },
       uShadowMap2: { value: this.csmTargets[2].depthTexture },
@@ -386,20 +402,27 @@ export class RenderPipeline {
     bu.uDir.value.set(0, 1 / H);
     this._fs(this.ssaoBlurMat, this.ssaoBlurV);
 
-    // 4. Deferred lighting
+    // 4. Screen-space GI (half res) from last frame's resolved HDR
     if (prof) prof.mark(4);
+    const gu = this.giMat.uniforms;
+    gu.uPrevColorTex.value = this.taaTargets[1 - this.taaIndex].texture; // previous TAA output
+    gu.uHistValid.value = this.taaHistoryValid ? 1.0 : 0.0;
+    this._fs(this.giMat, this.giTarget);
+
+    // 5. Deferred lighting
+    if (prof) prof.mark(5);
     this._fs(this.lightingMat, this.hdrTarget);
 
-    // 5. Half-res volumetrics
-    if (prof) prof.mark(5);
+    // 6. Half-res volumetrics
+    if (prof) prof.mark(6);
     this._fs(this.volMat, this.volTarget);
 
-    // 6. SSR
-    if (prof) prof.mark(6);
+    // 7. SSR
+    if (prof) prof.mark(7);
     this._fs(this.ssrMat, this.ssrTarget);
 
-    // 7. TAA resolve (ping-pong)
-    if (prof) prof.mark(7);
+    // 8. TAA resolve (ping-pong)
+    if (prof) prof.mark(8);
     const taaOut = this.taaTargets[this.taaIndex];
     const tu = this.taaMat.uniforms;
     tu.uHistTex.value = this.taaTargets[1 - this.taaIndex].texture;
@@ -407,13 +430,13 @@ export class RenderPipeline {
     this._fs(this.taaMat, taaOut);
     this.taaIndex = 1 - this.taaIndex;
 
-    // 8. Motion blur
-    if (prof) prof.mark(8);
+    // 9. Motion blur
+    if (prof) prof.mark(9);
     this.mbMat.uniforms.uSrcTex.value = taaOut.texture;
     this._fs(this.mbMat, this.mbTarget);
 
-    // 9. Bloom pyramid
-    if (prof) prof.mark(9);
+    // 10. Bloom pyramid
+    if (prof) prof.mark(10);
     const dm = this.bloomDownMat.uniforms;
     let srcTex = this.mbTarget.texture;
     let srcW = W;
@@ -438,8 +461,8 @@ export class RenderPipeline {
       upSrc = dst.texture;
     }
 
-    // 10. Composite + ACES -> LDR, FXAA -> present target
-    if (prof) prof.mark(10);
+    // 11. Composite + ACES -> LDR, FXAA -> present target
+    if (prof) prof.mark(11);
     this._fs(this.tonemapMat, this.ldrTarget);
     this._fs(this.fxaaMat, this.presentTarget);
 
@@ -457,6 +480,8 @@ export class RenderPipeline {
     this.volMat.uniforms.uVolSteps.value = preset.volSteps;
     this.ssrMat.uniforms.uSsrSteps.value = preset.ssrSteps;
     this.mbMat.uniforms.uMbSamples.value = preset.mbSamples;
+    this.giMat.uniforms.uGiRays.value = preset.giRays;
+    this.giMat.uniforms.uGiSteps.value = preset.giSteps;
   }
 
   destroy() {
@@ -467,13 +492,13 @@ export class RenderPipeline {
     this.gbuffer.depthTexture.dispose();
     this.gbuffer.dispose();
     const targets = [
-      this.hdrTarget, this.ssaoTarget, this.ssaoBlurH, this.ssaoBlurV, this.volTarget,
+      this.hdrTarget, this.ssaoTarget, this.ssaoBlurH, this.ssaoBlurV, this.volTarget, this.giTarget,
       this.ssrTarget, this.mbTarget, this.ldrTarget, this.presentTarget,
       ...this.taaTargets, ...this.bloomDown, ...this.bloomUp
     ];
     for (const rt of targets) rt.dispose();
     const mats = [
-      this.ssaoMat, this.ssaoBlurMat, this.lightingMat, this.volMat, this.ssrMat, this.taaMat,
+      this.ssaoMat, this.ssaoBlurMat, this.giMat, this.lightingMat, this.volMat, this.ssrMat, this.taaMat,
       this.mbMat, this.bloomDownMat, this.bloomUpMat, this.tonemapMat, this.fxaaMat, this.copyMat
     ];
     for (const m of mats) m.dispose();

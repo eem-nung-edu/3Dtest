@@ -24,7 +24,7 @@ import {
   PATH_LOOP_SEC,
   RENDER_WIDTH,
   RENDER_HEIGHT
-} from './config.js?v=3.0.0';
+} from './config.js?v=3.1.0';
 import {
   GBUFFER_VERT,
   GBUFFER_FRAG,
@@ -33,7 +33,7 @@ import {
   CSM_DEPTH_VERT,
   CSM_DEPTH_FRAG,
   PREPASS_VERT
-} from './shaders.js?v=3.0.0';
+} from './shaders.js?v=3.1.0';
 
 const FLOOR_COUNT = 529; // 23 x 23 courtyard grid
 const PILLAR_COUNT = 1031; // 5 colonnade rings
@@ -42,7 +42,7 @@ const WALL_COUNT = 520;
 const TOTAL_INSTANCES = FLOOR_COUNT + PILLAR_COUNT + BEAM_COUNT + WALL_COUNT; // 2560
 const SECTOR_STRIDE = 37; // coprime with SECTORS -> balanced, spatially spread assignment
 const FOLIAGE_COUNT = 3200;
-const MAX_LIGHTS = 32; // must match uPointPos[32] / uPointColor[32] in LIGHTING_FRAG
+const MAX_LIGHTS = 64; // must match uPointPos[64] / uPointColor[64] in LIGHTING_FRAG
 const TEX_UNIFORMS = ['uTexA', 'uTexB', 'uTexC', 'uTexD'];
 
 // Corridor between colonnade ring 1 (r 15.3) and ring 2 (r 22.1)
@@ -69,9 +69,10 @@ function createRng(seed) {
   };
 }
 
-/** Fluted, banded column: 24 radial x 10 height segments (528 triangles). */
+/** Fluted, banded column: 36 radial x 16 height segments (1224 triangles, ~3.1M per pass —
+ *  modern games draw 3-10M triangles per frame). */
 function createDetailedPillarGeometry() {
-  const geo = new THREE.CylinderGeometry(0.88, 1.05, 4.2, 24, 10, false);
+  const geo = new THREE.CylinderGeometry(0.88, 1.05, 4.2, 36, 16, false);
   const pos = geo.attributes.position;
   const uv = geo.attributes.uv;
   for (let i = 0; i < pos.count; i++) {
@@ -93,9 +94,9 @@ function createDetailedPillarGeometry() {
   return geo;
 }
 
-/** Low-poly shadow proxy (8 sides, 32 triangles), slightly inside the visible column. */
+/** Shadow LOD1 proxy (16 sides x 2, 96 triangles), slightly inside the visible column. */
 function createShadowProxyGeometry() {
-  return new THREE.CylinderGeometry(0.8, 0.95, 4.1, 8, 1, false);
+  return new THREE.CylinderGeometry(0.8, 0.95, 4.1, 16, 2, false);
 }
 
 /** 3 crossed 2x2-segment cards (24 triangles) for alpha-cutout overdraw. */
@@ -166,7 +167,7 @@ export class BenchmarkScene {
     for (let i = 0; i < MAX_LIGHTS; i++) {
       const c = palette[i % palette.length];
       this.pointPositions.push(new THREE.Vector3());
-      this.pointColors.push(new THREE.Vector3(c[0], c[1], c[2]).multiplyScalar(0.32));
+      this.pointColors.push(new THREE.Vector3(c[0], c[1], c[2]).multiplyScalar(0.2)); // 64 lights: dimmer each, similar total brightness
     }
 
     const preset = LOAD_PRESETS[DEFAULT_PRESET];

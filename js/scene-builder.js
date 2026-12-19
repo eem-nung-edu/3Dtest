@@ -24,7 +24,7 @@ import {
   PATH_LOOP_SEC,
   RENDER_WIDTH,
   RENDER_HEIGHT
-} from './config.js?v=3.2.0';
+} from './config.js?v=3.3.1';
 import {
   GBUFFER_VERT,
   GBUFFER_FRAG,
@@ -33,7 +33,7 @@ import {
   CSM_DEPTH_VERT,
   CSM_DEPTH_FRAG,
   PREPASS_VERT
-} from './shaders.js?v=3.2.0';
+} from './shaders.js?v=3.3.1';
 
 const FLOOR_COUNT = 529; // 23 x 23 courtyard grid
 const PILLAR_COUNT = 1031; // 5 colonnade rings
@@ -183,7 +183,8 @@ export class BenchmarkScene {
       uTime: { value: 0.0 },
       uPrevTime: { value: 0.0 },
       uPomSteps: { value: preset.pomSteps },
-      uPrevViewProj: { value: new THREE.Matrix4() }
+      uPrevViewProj: { value: new THREE.Matrix4() },
+      uJitterVel: { value: new THREE.Vector2() } // upscaling-mode jitter delta (UV), set by the pipeline
     };
     this.csmUniforms = {
       uLightSpaceMatrix: { value: new THREE.Matrix4() }
@@ -322,6 +323,7 @@ export class BenchmarkScene {
           uPomSteps: su.uPomSteps,
           uUnitLayers: su.uUnitLayers,
           uPrevViewProj: su.uPrevViewProj,
+          uJitterVel: su.uJitterVel,
           uTexA: { value: null },
           uTexB: { value: null },
           uTexC: { value: null },
@@ -369,7 +371,8 @@ export class BenchmarkScene {
         uTexArray: { value: null },
         uTime: su.uTime,
         uPrevTime: su.uPrevTime,
-        uPrevViewProj: su.uPrevViewProj
+        uPrevViewProj: su.uPrevViewProj,
+        uJitterVel: su.uJitterVel
       },
       side: THREE.DoubleSide
     });

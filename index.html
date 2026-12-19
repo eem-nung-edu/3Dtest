@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>NovaBench 3D — Ігровий GPU &amp; VRAM Бенчмарк (Three.js r186)</title>
-  <link rel="stylesheet" href="./style.css?v=3.2.0" />
+  <link rel="stylesheet" href="./style.css?v=3.3.1" />
   <script type="importmap">
     {
       "imports": {
@@ -91,7 +91,7 @@
           <label class="field">
             <span>Профіль графічного навантаження</span>
             <select id="select-load-preset">
-              <option value="game" selected>Ігровий 1080p High без DLSS (RTX 3050 75 Вт ≈ 50–60 FPS — рекомендовано)</option>
+              <option value="game" selected>Ігровий 1080p без DLSS (рівень сучасних AAA: RTX 3050 75 Вт ≈ 50–60 FPS — рекомендовано)</option>
               <option value="extreme">Extreme 1080p (для RTX 3060 / 4060+)</option>
             </select>
           </label>
@@ -108,15 +108,15 @@
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="full" checked />
             <span>
-              <strong>Повний (~2:45)</strong>
-              <small>База + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + статичний рівень 4.5 ГБ + повтор</small>
+              <strong>Повний (~3:00)</strong>
+              <small>База + DLSS Quality + драбина VRAM 2.5 → 6.0 ГБ + статичний 4.5 ГБ + повтор</small>
             </span>
           </label>
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="express" />
             <span>
-              <strong>Швидкий (~1:45)</strong>
-              <small>База + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + статичний 4.5 ГБ + повтор</small>
+              <strong>Швидкий (~1:55)</strong>
+              <small>База + DLSS Quality + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + статичний 4.5 ГБ + повтор</small>
             </span>
           </label>
         </fieldset>
@@ -247,7 +247,8 @@
         <div class="kpi-card">
           <span class="kpi-label">Швидкість GPU (гра влазить у VRAM)</span>
           <strong id="rep-speed" class="kpi-value mono">—</strong>
-          <small>GPU + шина пам'яті + ліміт потужності (база 2.0 ГБ)</small>
+          <small>GPU + шина пам'яті + ліміт потужності (база 2.0 ГБ, нативний 1080p)</small>
+          <small id="rep-dlss" class="mono text-ok"></small>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Ефективна VRAM для гри, ГБ на кадр</span>
@@ -262,6 +263,25 @@
       </div>
 
       <div id="rep-diagnosis" class="diag-list"></div>
+
+      <div class="chart-section">
+        <div class="section-head">
+          <h3>Яка якість текстур влізе у відеопам'ять (1080p)</h3>
+        </div>
+        <p id="rep-games-note" class="subtitle"></p>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Гра</th>
+                <th>VRAM Low / Medium / High, ГБ</th>
+                <th>Цей ноутбук: текстури без фризів</th>
+              </tr>
+            </thead>
+            <tbody id="rep-games-body"></tbody>
+          </table>
+        </div>
+      </div>
 
       <div class="chart-section">
         <div class="section-head">
@@ -316,6 +336,6 @@
     <div id="compare-result"></div>
   </dialog>
 
-  <script type="module" src="./js/main.js?v=3.2.0"></script>
+  <script type="module" src="./js/main.js?v=3.3.1"></script>
 </body>
 </html>

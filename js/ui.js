@@ -4,8 +4,9 @@
  * sparkline draws at 10 Hz onto a tiny dedicated 2D canvas (3 batched paths).
  */
 
-import { decodeCompareCode } from './metrics.js?v=3.2.0';
-import { TIE_THRESHOLD_PCT, KNEE_TIE_GB, BENCH_VERSION, DEFAULT_PRESET } from './config.js?v=3.2.0';
+import { decodeCompareCode } from './metrics.js?v=3.3.1';
+import { TIE_THRESHOLD_PCT, KNEE_TIE_GB, BENCH_VERSION, DEFAULT_PRESET } from './config.js?v=3.3.1';
+import { GAMES, GAMES_UPDATED, cardEquivalentGB, gameVerdict, needText } from './games.js?v=3.3.1';
 
 const PRESET_NAMES = { game: 'Ігровий High', extreme: 'Extreme' };
 
@@ -55,6 +56,9 @@ export class BenchUI {
       repTitle: $('rep-title'),
       repSubtitle: $('rep-subtitle'),
       repSpeed: $('rep-speed'),
+      repDlss: $('rep-dlss'),
+      repGamesBody: $('rep-games-body'),
+      repGamesNote: $('rep-games-note'),
       repModern: $('rep-modern'),
       repKnee: $('rep-knee'),
       repThermal: $('rep-thermal'),
@@ -238,6 +242,9 @@ export class BenchUI {
       `CPU-навантаження: ${report.cpuWorkers ? `${report.cpuWorkers} потоки` : 'вимк.'} · v${report.v}`;
 
     this.el.repSpeed.textContent = report.speedScore.toFixed(1);
+    this.el.repDlss.textContent = report.dlssFps != null
+      ? `З DLSS Quality (720p→1080p): ${report.dlssFps.toFixed(1)} FPS${report.dlssGainPct != null ? ` (+${report.dlssGainPct.toFixed(0)}%)` : ''}`
+      : '';
     this.el.repModern.textContent = report.modernScore.toFixed(1);
 
     const knee = kneeText(report.kneeGB, report.kneeAll, report.phases);
@@ -290,6 +297,7 @@ export class BenchUI {
     }
     this.el.repTableBody.replaceChildren(rows);
 
+    this._renderGames(report);
     this.el.repCodeBox.value = report.compareCode;
     this._drawTimelineChart(timeline, report.phases);
   }
@@ -484,6 +492,7 @@ export class BenchUI {
     const modernV = verdict(curr.modernScore, other.mo);
     addRow('Швидкість GPU (гра влазить у VRAM)', curr.speedScore, other.s);
     addRow('Сучасна гра 4.5–5.5 ГБ (оцінка)', curr.modernScore, other.mo);
+    if (curr.dlssFps != null && other.df != null) addRow('З DLSS Quality (720p→1080p), FPS', curr.dlssFps, other.df);
     rows.push([
       'Ефективна VRAM для гри, ГБ на кадр',
       kneeText(curr.kneeGB, curr.kneeAll, curr.phases),
@@ -557,7 +566,58 @@ export class BenchUI {
           <tbody>${tableRows}</tbody>
         </table>
       </div>
+      ${this._compareGamesHtml(curr, other, nameA, nameB)}
     `;
+  }
+
+  /** Card-size equivalent of a report (current) or a decoded compare code (other). */
+  _cardGB(kneeGB, kneeAll, stepsGB) {
+    const first = stepsGB.length ? Math.min(...stepsGB) : null;
+    return { gb: cardEquivalentGB(kneeGB, kneeGB == null && stepsGB.length ? false : null, first), atLeast: Boolean(kneeAll) };
+  }
+
+  _renderGames(report) {
+    const steps = report.phases.filter((p) => p.kind === 'step').map((p) => p.hotGB);
+    const card = this._cardGB(report.kneeGB, report.kneeAll, steps);
+    this.el.repGamesNote.textContent = card.gb == null
+      ? 'Межу відеопам\'яті не виміряно — оцінка по іграх недоступна.'
+      : `Ефективна відеопам'ять цього ноутбука ≈ ${card.atLeast ? '≥ ' : ''}${card.gb.toFixed(1)} ГБ (як у відеокарти такого обсягу). ` +
+        `Відеопам'ять ідуть переважно на текстури: таблиця показує, яка якість текстур влізе без фризів (швидкість — окремо, оцінка «Швидкість GPU»). ` +
+        `High у сучасних AAA зазвичай вимагає 8 ГБ. Потреби орієнтовні, з мінімальних / рекомендованих вимог і оглядів (станом на ${GAMES_UPDATED}); DLSS майже не зменшує пам'ять під текстури.`;
+    const frag = document.createDocumentFragment();
+    for (const g of GAMES) {
+      const v = gameVerdict(card.gb, card.atLeast, g);
+      const tr = document.createElement('tr');
+      for (const [val, cls] of [[g.name, ''], [needText(g), ''], [v.text, v.level ? `text-${v.level}` : '']]) {
+        const td = document.createElement('td');
+        td.textContent = val;
+        if (cls) td.className = cls;
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    this.el.repGamesBody.replaceChildren(frag);
+  }
+
+  _compareGamesHtml(curr, other, nameA, nameB) {
+    const a = this._cardGB(curr.kneeGB, curr.kneeAll, curr.phases.filter((p) => p.kind === 'step').map((p) => p.hotGB));
+    const b = this._cardGB(other.kn, other.ka === 1, other.p.filter((r) => /^s\d/.test(r[0])).map((r) => r[1]));
+    const rows = GAMES.map((g) => {
+      const va = gameVerdict(a.gb, a.atLeast, g);
+      const vb = gameVerdict(b.gb, b.atLeast, g);
+      const cell = (v) => `<td class="${v.level ? `text-${v.level}` : ''}">${escapeHtml(v.text)}</td>`;
+      return `<tr><td>${escapeHtml(g.name)}</td><td>${needText(g)}</td>${cell(va)}${cell(vb)}</tr>`;
+    }).join('');
+    const fmt = (c) => (c.gb == null ? 'н/д' : `${c.atLeast ? '≥ ' : '≈ '}${c.gb.toFixed(1)} ГБ`);
+    return `
+      <h4>Яка якість текстур влізе у відеопам'ять (1080p)</h4>
+      <p class="subtitle">Еквівалент відеокарти: ${escapeHtml(nameA)} ${fmt(a)} · ${escapeHtml(nameB)} ${fmt(b)}. Потреби ігор орієнтовні (станом на ${GAMES_UPDATED}).</p>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Гра</th><th>VRAM Low / Medium / High, ГБ</th><th>${escapeHtml(nameA)}</th><th>${escapeHtml(nameB)}</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
   }
 }
 

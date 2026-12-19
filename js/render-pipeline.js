@@ -7,6 +7,8 @@
  *  3. SSAO + bilateral blur  4. Half-res SSGI  5. Deferred lighting (sun/CSM, 64 lights, IBL,
  *  GI, sky) -> HDR  6. Half-res volumetrics  7. SSR  8. TAA  9. Motion blur  10. Bloom
  * 11. Composite + ACES -> LDR, FXAA -> present target.
+ * Upscaling mode ('dlss', DLSS/FSR 2 Quality class): passes 0-7 run at 1280x720 with sub-pixel
+ * jitter, pass 8 is a temporal upscaler to 1920x1080, FXAA is replaced by RCAS-like sharpening.
  * present() copies the present target to the canvas once per display refresh (not timed),
  * so K frames can be rendered per refresh without VSync idling the GPU.
  * Zero per-frame heap allocations.
@@ -21,8 +23,10 @@ import {
   CSM_SIZE,
   CSM_SPLITS,
   LOAD_PRESETS,
-  DEFAULT_PRESET
-} from './config.js?v=3.2.0';
+  DEFAULT_PRESET,
+  DLSS_WIDTH,
+  DLSS_HEIGHT
+} from './config.js?v=3.3.1';
 import {
   FULLSCREEN_VERT,
   SSAO_FRAG,
@@ -37,11 +41,26 @@ import {
   BLOOM_UPSAMPLE_FRAG,
   TONEMAP_FRAG,
   FXAA_FRAG,
+  UPSCALE_FRAG,
+  SHARPEN_FRAG,
   COPY_FRAG
-} from './shaders.js?v=3.2.0';
+} from './shaders.js?v=3.3.1';
 
 const W = RENDER_WIDTH;
 const H = RENDER_HEIGHT;
+
+// Halton(2,3) sub-pixel jitter sequence (8 phases, as DLSS / FSR 2 recommend at 1.5x scale)
+function halton(i, b) {
+  let f = 1;
+  let r = 0;
+  while (i > 0) {
+    f /= b;
+    r += f * (i % b);
+    i = Math.floor(i / b);
+  }
+  return r;
+}
+const JITTER = Array.from({ length: 8 }, (_, k) => [halton(k + 1, 2) - 0.5, halton(k + 1, 3) - 0.5]);
 
 function fsMaterial(fragmentShader, uniforms) {
   return new THREE.ShaderMaterial({
@@ -104,6 +123,12 @@ export class RenderPipeline {
 
     this.taaIndex = 0;
     this.taaHistoryValid = false;
+    this.renderMode = 'native';
+    this.iw = W; // internal (render) resolution
+    this.ih = H;
+    this._jitterIndex = 0;
+    this._jitter = new THREE.Vector2();
+    this._prevJitter = new THREE.Vector2();
 
     this._initTargets();
     this._initMaterials();
@@ -253,7 +278,18 @@ export class RenderPipeline {
       uCurrTex: { value: this.hdrTarget.texture },
       uHistTex: { value: null },
       uMotionTex: { value: this.gMotion },
-      uTexelSize: { value: texel },
+      uTexelSize: { value: new THREE.Vector2(1 / W, 1 / H) }, // internal res (own object)
+      uHistValid: { value: 0.0 }
+    });
+
+    this.upscaleMat = fsMaterial(UPSCALE_FRAG, {
+      uCurrTex: { value: this.hdrTarget.texture },
+      uHistTex: { value: null },
+      uMotionTex: { value: this.gMotion },
+      uDepthTex: { value: this.depthTex },
+      uInSize: { value: new THREE.Vector2(DLSS_WIDTH, DLSS_HEIGHT) },
+      uOutTexel: { value: new THREE.Vector2(1 / W, 1 / H) },
+      uJitterUv: { value: new THREE.Vector2() },
       uHistValid: { value: 0.0 }
     });
 
@@ -284,6 +320,11 @@ export class RenderPipeline {
     });
 
     this.fxaaMat = fsMaterial(FXAA_FRAG, {
+      uLdrTex: { value: this.ldrTarget.texture },
+      uTexelSize: { value: texel }
+    });
+
+    this.sharpenMat = fsMaterial(SHARPEN_FRAG, {
       uLdrTex: { value: this.ldrTarget.texture },
       uTexelSize: { value: texel }
     });
@@ -357,6 +398,24 @@ export class RenderPipeline {
     const scene = this.benchScene;
     const cam = scene.camera;
     const masks = renderer.state.buffers;
+    const dl = this.renderMode === 'dlss';
+    const jitterVel = scene.sharedUniforms.uJitterVel.value;
+
+    if (dl) {
+      // Sub-pixel jitter of the projection (NDC shift = +jx, +jy)
+      cam.updateProjectionMatrix();
+      const j = JITTER[this._jitterIndex++ & 7];
+      const jx = (j[0] * 2) / this.iw;
+      const jy = (j[1] * 2) / this.ih;
+      cam.projectionMatrix.elements[8] -= jx;
+      cam.projectionMatrix.elements[9] -= jy;
+      cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+      if (!this.taaHistoryValid) this._prevJitter.set(jx, jy);
+      this._jitter.set(jx, jy);
+      jitterVel.set((jx - this._prevJitter.x) * 0.5, (jy - this._prevJitter.y) * 0.5);
+    } else {
+      jitterVel.set(0, 0);
+    }
 
     this._viewProj.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
     this._invViewProj.copy(this._viewProj).invert();
@@ -396,10 +455,10 @@ export class RenderPipeline {
     this._fs(this.ssaoMat, this.ssaoTarget);
     const bu = this.ssaoBlurMat.uniforms;
     bu.uAoTex.value = this.ssaoTarget.texture;
-    bu.uDir.value.set(1 / W, 0);
+    bu.uDir.value.set(1 / this.iw, 0);
     this._fs(this.ssaoBlurMat, this.ssaoBlurH);
     bu.uAoTex.value = this.ssaoBlurH.texture;
-    bu.uDir.value.set(0, 1 / H);
+    bu.uDir.value.set(0, 1 / this.ih);
     this._fs(this.ssaoBlurMat, this.ssaoBlurV);
 
     // 4. Screen-space GI (half res) from last frame's resolved HDR
@@ -421,13 +480,22 @@ export class RenderPipeline {
     if (prof) prof.mark(7);
     this._fs(this.ssrMat, this.ssrTarget);
 
-    // 8. TAA resolve (ping-pong)
+    // 8. TAA resolve, or temporal upscale 720p -> 1080p (ping-pong, output resolution)
     if (prof) prof.mark(8);
     const taaOut = this.taaTargets[this.taaIndex];
-    const tu = this.taaMat.uniforms;
-    tu.uHistTex.value = this.taaTargets[1 - this.taaIndex].texture;
-    tu.uHistValid.value = this.taaHistoryValid ? 1.0 : 0.0;
-    this._fs(this.taaMat, taaOut);
+    const histTex = this.taaTargets[1 - this.taaIndex].texture;
+    if (dl) {
+      const uu = this.upscaleMat.uniforms;
+      uu.uHistTex.value = histTex;
+      uu.uHistValid.value = this.taaHistoryValid ? 1.0 : 0.0;
+      uu.uJitterUv.value.set(this._jitter.x * 0.5, this._jitter.y * 0.5);
+      this._fs(this.upscaleMat, taaOut);
+    } else {
+      const tu = this.taaMat.uniforms;
+      tu.uHistTex.value = histTex;
+      tu.uHistValid.value = this.taaHistoryValid ? 1.0 : 0.0;
+      this._fs(this.taaMat, taaOut);
+    }
     this.taaIndex = 1 - this.taaIndex;
 
     // 9. Motion blur
@@ -461,18 +529,51 @@ export class RenderPipeline {
       upSrc = dst.texture;
     }
 
-    // 11. Composite + ACES -> LDR, FXAA -> present target
+    // 11. Composite + ACES -> LDR, FXAA (native) / sharpening (upscaled) -> present target
     if (prof) prof.mark(11);
     this._fs(this.tonemapMat, this.ldrTarget);
-    this._fs(this.fxaaMat, this.presentTarget);
+    this._fs(dl ? this.sharpenMat : this.fxaaMat, this.presentTarget);
 
     this._prevViewProj.copy(this._viewProj);
+    this._prevJitter.copy(this._jitter);
     this.taaHistoryValid = true;
   }
 
   /** Copies the last frame to the canvas (once per display refresh, outside the GPU timer). */
   present() {
     this._fs(this.copyMat, null);
+  }
+
+  /**
+   * 'native' (1920x1080) or 'dlss' (1280x720 internal + temporal upscale to 1080p). Resizes the
+   * internal-resolution targets (reallocated on next use), sets the texture LOD bias like
+   * upscalers do (textures sharp as at native res) and resets the history.
+   */
+  setRenderMode(mode) {
+    const m = mode === 'dlss' ? 'dlss' : 'native';
+    if (m === this.renderMode) return;
+    this.renderMode = m;
+    const iw = m === 'dlss' ? DLSS_WIDTH : W;
+    const ih = m === 'dlss' ? DLSS_HEIGHT : H;
+    this.iw = iw;
+    this.ih = ih;
+    for (const rt of [this.gbuffer, this.hdrTarget, this.ssaoTarget, this.ssaoBlurH, this.ssaoBlurV, this.ssrTarget]) {
+      rt.setSize(iw, ih);
+    }
+    const dt = this.gbuffer.depthTexture; // make sure the depth texture is re-created at the new size
+    dt.image.width = iw;
+    dt.image.height = ih;
+    dt.dispose();
+    this.volTarget.setSize(iw >> 1, ih >> 1);
+    this.giTarget.setSize(iw >> 1, ih >> 1);
+    this.taaMat.uniforms.uTexelSize.value.set(1 / iw, 1 / ih);
+    this.upscaleMat.uniforms.uInSize.value.set(iw, ih);
+    this.benchScene.sharedUniforms.uLodBias.value = -0.5 + Math.log2(ih / H);
+    this.benchScene.sharedUniforms.uJitterVel.value.set(0, 0);
+    this.benchScene.camera.updateProjectionMatrix();
+    this._jitter.set(0, 0);
+    this._prevJitter.set(0, 0);
+    this.resetHistory();
   }
 
   setLoadPreset(preset) {
@@ -498,6 +599,7 @@ export class RenderPipeline {
     ];
     for (const rt of targets) rt.dispose();
     const mats = [
+      this.upscaleMat, this.sharpenMat,
       this.ssaoMat, this.ssaoBlurMat, this.giMat, this.lightingMat, this.volMat, this.ssrMat, this.taaMat,
       this.mbMat, this.bloomDownMat, this.bloomUpMat, this.tonemapMat, this.fxaaMat, this.copyMat
     ];

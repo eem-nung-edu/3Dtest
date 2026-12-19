@@ -14,13 +14,16 @@
  * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size).
  */
 
-export const BENCH_VERSION = '3.2.0';
+export const BENCH_VERSION = '3.3.1';
 export const COMPARE_PREFIX = 'NB3:';
 
 export const RENDER_WIDTH = 1920;
 export const RENDER_HEIGHT = 1080;
 export const HALF_WIDTH = 960;
 export const HALF_HEIGHT = 540;
+// Upscaling mode (DLSS / FSR 2 "Quality": 66.7% per axis -> 1280x720 rendered, 1080p output)
+export const DLSS_WIDTH = 1280;
+export const DLSS_HEIGHT = 720;
 
 // Shading workload presets. Both laptops MUST use the same preset (compare warns otherwise).
 // Shader loop limits: pomSteps <= 16, lights <= 64, volSteps <= 128, ssaoSamples <= 32,
@@ -31,7 +34,7 @@ export const HALF_HEIGHT = 540;
 export const LOAD_PRESETS = {
   game: {
     id: 'game',
-    label: 'Ігровий 1080p High без DLSS (RTX 3050 75 Вт ≈ 50–60 FPS)',
+    label: 'Ігровий 1080p без DLSS (рівень сучасних AAA, RTX 3050 75 Вт ≈ 50–60 FPS)',
     pomSteps: 16,
     lights: 64,
     volSteps: 96,
@@ -140,6 +143,8 @@ export function workingSetMB(units) {
 }
 
 function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, stepSettle, stepSec, staticSec }) {
+  // Upscaling phase measures exactly the first half of the base window (same path frames)
+  const dlssSec = baseSec / 2;
   const list = [
     {
       id: 'warmup',
@@ -162,6 +167,18 @@ function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, step
       hotGB: 2.0,
       scored: true,
       desc: 'Гра, що вільно влазить у будь-яку з карт: чиста швидкість GPU, шини пам\'яті та ліміту потужності.'
+    },
+    {
+      id: 'p1_dlss',
+      kind: 'dlss',
+      render: 'dlss',
+      name: 'Як з DLSS Quality: рендер 720p → апскейл 1080p (кадр 2.0 ГБ)',
+      shortName: 'DLSS Quality',
+      settleSec: baseSettle,
+      measureSec: dlssSec,
+      hotGB: 2.0,
+      scored: true,
+      desc: 'Як грають на RTX 3050 насправді: 1280×720 + часовий апскейл до 1080p і різкість. Ті самі кадри, що в першій половині бази.'
     }
   ];
   for (const gb of steps) {
@@ -211,8 +228,8 @@ function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, step
 export const RUN_MODES = {
   full: {
     id: 'full',
-    label: 'Повний тест (~2:45)',
-    description: 'Прогрів + база + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + статичний рівень 4.5 ГБ + повтор бази.',
+    label: 'Повний тест (~3:00)',
+    description: 'Прогрів + база + DLSS Quality + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + статичний рівень 4.5 ГБ + повтор бази.',
     phases: buildPhases({
       warmupSec: 12,
       baseSec: 24,
@@ -226,8 +243,8 @@ export const RUN_MODES = {
   },
   express: {
     id: 'express',
-    label: 'Швидкий тест (~1:45)',
-    description: 'Прогрів + база + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + статичний рівень 4.5 ГБ + повтор бази.',
+    label: 'Швидкий тест (~1:55)',
+    description: 'Прогрів + база + DLSS Quality + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + статичний рівень 4.5 ГБ + повтор бази.',
     phases: buildPhases({
       warmupSec: 8,
       baseSec: 16,

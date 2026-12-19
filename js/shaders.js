@@ -202,6 +202,7 @@ uniform float uTime;
 uniform int uPomSteps;
 uniform float uUnitLayers;
 uniform vec3 uPoolTint;
+uniform vec2 uJitterVel;
 
 in vec3 vWorldPos;
 in vec3 vNormal;
@@ -279,7 +280,8 @@ void main() {
               * smoothstep(0.65, 0.95, vMetal);
   float emissive = strip * (0.75 + 0.25 * sin(uTime * 2.5 + layerIdx));
 
-  vec2 vel = (vCurClip.xy / vCurClip.w - vPrevClip.xy / vPrevClip.w) * 0.5;
+  // Velocity without the sub-pixel jitter of the upscaling mode (as DLSS / FSR 2 expect)
+  vec2 vel = (vCurClip.xy / vCurClip.w - vPrevClip.xy / vPrevClip.w) * 0.5 - uJitterVel;
 
   gAlbedo = vec4(sqrt(albedo), vMetal); // gamma-2 storage keeps RGBA8 precision in darks
   gNormal = vec4(N, rough);
@@ -330,6 +332,7 @@ precision highp float;
 precision highp sampler2DArray;
 
 uniform sampler2DArray uTexArray;
+uniform vec2 uJitterVel;
 
 in vec3 vWorldPos;
 in vec3 vNormal;
@@ -352,7 +355,8 @@ void main() {
   float tex = texture(uTexArray, vec3(vUv * 2.0, floor(vLayer + 0.5))).r;
   vec3 leaf = mix(vec3(0.07, 0.22, 0.08), vec3(0.24, 0.36, 0.10), tex);
   vec3 N = normalize(gl_FrontFacing ? vNormal : -vNormal);
-  vec2 vel = (vCurClip.xy / vCurClip.w - vPrevClip.xy / vPrevClip.w) * 0.5;
+  // Velocity without the sub-pixel jitter of the upscaling mode (as DLSS / FSR 2 expect)
+  vec2 vel = (vCurClip.xy / vCurClip.w - vPrevClip.xy / vPrevClip.w) * 0.5 - uJitterVel;
 
   gAlbedo = vec4(sqrt(leaf), 0.0); // leaf colour is linear; gamma-2 storage like architecture
   gNormal = vec4(N, 0.62);
@@ -1035,6 +1039,112 @@ void main() {
                                   + texture(uLdrTex, vUv + dir * 0.5).rgb);
   float lB = dot(rgbB, vec3(0.299, 0.587, 0.114));
   outColor = vec4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 14. TEMPORAL UPSCALER 720p -> 1080p (DLSS / FSR 2 Quality class): jittered input, 3x3
+//     reconstruction filter, closest-depth dilated motion vectors, Catmull-Rom history fetch,
+//     variance clipping. WebGL has no tensor cores, so this runs on shader cores like FSR 2
+//     (cost on an RTX 3050 is in the same ~1 ms range as DLSS).
+// ---------------------------------------------------------------------------
+export const UPSCALE_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uCurrTex;   // internal-resolution HDR
+uniform sampler2D uHistTex;   // output-resolution history
+uniform sampler2D uMotionTex; // internal-resolution velocity (UV units)
+uniform sampler2D uDepthTex;  // internal-resolution depth
+uniform vec2 uInSize;
+uniform vec2 uOutTexel;
+uniform vec2 uJitterUv;
+uniform float uHistValid;
+
+in vec2 vUv;
+out vec4 outColor;
+
+vec3 catmullRomHistory(vec2 uv) {
+  vec2 texSize = 1.0 / uOutTexel;
+  vec2 samplePos = uv * texSize;
+  vec2 tp1 = floor(samplePos - 0.5) + 0.5;
+  vec2 f = samplePos - tp1;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 tp0 = (tp1 - 1.0) * uOutTexel;
+  vec2 tp3 = (tp1 + 2.0) * uOutTexel;
+  vec2 tp12 = (tp1 + w2 / w12) * uOutTexel;
+  vec3 r = textureLod(uHistTex, vec2(tp12.x, tp0.y), 0.0).rgb * (w12.x * w0.y)
+         + textureLod(uHistTex, vec2(tp0.x, tp12.y), 0.0).rgb * (w0.x * w12.y)
+         + textureLod(uHistTex, tp12, 0.0).rgb * (w12.x * w12.y)
+         + textureLod(uHistTex, vec2(tp3.x, tp12.y), 0.0).rgb * (w3.x * w12.y)
+         + textureLod(uHistTex, vec2(tp12.x, tp3.y), 0.0).rgb * (w12.x * w3.y);
+  float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return max(r / wsum, vec3(0.0));
+}
+
+void main() {
+  vec2 inPos = vUv * uInSize;
+  vec2 center = floor(inPos);
+  vec3 sum = vec3(0.0);
+  float wsum = 0.0;
+  vec3 m1 = vec3(0.0);
+  vec3 m2 = vec3(0.0);
+  float closest = 1.0;
+  vec2 closestUv = vUv;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 uvc = (center + vec2(float(x), float(y)) + 0.5) / uInSize;
+      vec3 s = textureLod(uCurrTex, uvc, 0.0).rgb;
+      vec2 d = (uvc - uJitterUv - vUv) * uInSize; // input pixels from this output pixel
+      float w = exp(-2.29 * dot(d, d));
+      sum += s * w;
+      wsum += w;
+      m1 += s;
+      m2 += s * s;
+      float z = textureLod(uDepthTex, uvc, 0.0).r;
+      if (z < closest) {
+        closest = z;
+        closestUv = uvc;
+      }
+    }
+  }
+  vec3 c = sum / max(wsum, 1e-4);
+  m1 *= (1.0 / 9.0);
+  m2 *= (1.0 / 9.0);
+  vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+
+  vec2 prevUv = vUv - textureLod(uMotionTex, closestUv, 0.0).xy;
+  vec3 h = clamp(catmullRomHistory(prevUv), m1 - 1.25 * sigma, m1 + 1.25 * sigma);
+  bool inside = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+  float hw = (uHistValid > 0.5 && inside) ? 0.92 : 0.0;
+  outColor = vec4(mix(c, h, hw), 1.0);
+}
+`;
+
+// Contrast-adaptive sharpening after the upscaler (FSR RCAS-like, LDR) -> present target
+export const SHARPEN_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uLdrTex;
+uniform vec2 uTexelSize;
+
+in vec2 vUv;
+out vec4 outColor;
+
+void main() {
+  vec3 c = texture(uLdrTex, vUv).rgb;
+  vec3 n = texture(uLdrTex, vUv + vec2(0.0, uTexelSize.y)).rgb;
+  vec3 s = texture(uLdrTex, vUv - vec2(0.0, uTexelSize.y)).rgb;
+  vec3 e = texture(uLdrTex, vUv + vec2(uTexelSize.x, 0.0)).rgb;
+  vec3 w = texture(uLdrTex, vUv - vec2(uTexelSize.x, 0.0)).rgb;
+  vec3 mn = min(c, min(min(n, s), min(e, w)));
+  vec3 mx = max(c, max(max(n, s), max(e, w)));
+  vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+  vec3 lobe = -amp * 0.18;
+  outColor = vec4(clamp((c + lobe * (n + s + e + w)) / (1.0 + 4.0 * lobe), 0.0, 1.0), 1.0);
 }
 `;
 

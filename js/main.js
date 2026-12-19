@@ -26,13 +26,13 @@ import {
   MATERIAL_SLOTS,
   unitsForWorkingSetGB,
   workingSetMB
-} from './config.js?v=3.2.0';
-import { runPreflight } from './preflight.js?v=3.2.0';
-import { VramPoolManager, TextureStreamer } from './vram-pool.js?v=3.2.0';
-import { BenchmarkScene } from './scene-builder.js?v=3.2.0';
-import { RenderPipeline } from './render-pipeline.js?v=3.2.0';
-import { GpuTimerRing, MetricsRecorder, PassProfiler } from './metrics.js?v=3.2.0';
-import { BenchUI } from './ui.js?v=3.2.0';
+} from './config.js?v=3.3.1';
+import { runPreflight } from './preflight.js?v=3.3.1';
+import { VramPoolManager, TextureStreamer } from './vram-pool.js?v=3.3.1';
+import { BenchmarkScene } from './scene-builder.js?v=3.3.1';
+import { RenderPipeline } from './render-pipeline.js?v=3.3.1';
+import { GpuTimerRing, MetricsRecorder, PassProfiler } from './metrics.js?v=3.3.1';
+import { BenchUI } from './ui.js?v=3.3.1';
 
 const STREAM_INTERVAL_SEC = UNIT_MB / STREAM_MB_PER_SEC; // one 42.7 MB unit every ~0.33 s
 const CALIBRATE_FIRST_SEC = 2.5; // warm-up: first K estimate from the rolling GPU time
@@ -48,7 +48,7 @@ class CpuLoad {
     this.stop();
     for (let i = 0; i < count; i++) {
       try {
-        const w = new Worker(new URL('./cpu-load.worker.js?v=3.2.0', import.meta.url));
+        const w = new Worker(new URL('./cpu-load.worker.js?v=3.3.1', import.meta.url));
         w.postMessage({ cmd: 'start', busyMs: CPU_LOAD_BUSY_MS });
         this.workers.push(w);
       } catch {
@@ -169,6 +169,7 @@ class NovaBenchApp {
   _releaseUnits() {
     this.benchScene.clearSlots();
     this.vramPool.disposeAll();
+    if (!this.contextLost) this.pipeline.setRenderMode('native');
   }
 
   async startBenchmark() {
@@ -279,6 +280,7 @@ class NovaBenchApp {
     run.nextSwapSec = STREAM_INTERVAL_SEC;
     this.streamer.reset(totalUnits, hotUnits);
     this.benchScene.applySlots(this.vramPool, this.streamer);
+    this.pipeline.setRenderMode(phase.render || 'native'); // 720p + upscale only in the DLSS phase
     this.benchScene.resetMotion();
     this.metrics.beginPhase(phase);
     this.gpuTimer.reset();

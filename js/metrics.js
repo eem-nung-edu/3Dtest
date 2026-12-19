@@ -28,7 +28,7 @@ import {
   KNEE_STUTTER_PCT,
   MODERN_STEPS_GB,
   RECOVER_RATIO
-} from './config.js?v=3.2.0';
+} from './config.js?v=3.3.1';
 
 const QUERY_RING = 64; // >= MAX_FRAMES_PER_RAF x frames of GPU latency
 
@@ -154,7 +154,7 @@ export class GpuTimerRing {
 }
 
 export const PASS_NAMES = ['shadow', 'prepass', 'gbuffer', 'ssao', 'gi', 'lighting', 'vol', 'ssr', 'taa', 'mblur', 'bloom', 'post'];
-const PASS_LABELS = ['тіні', 'pre-pass', 'G-buffer', 'SSAO', 'GI', 'освітлення', "об'єм. світло", 'SSR', 'TAA', 'motion blur', 'bloom', 'тонмап+FXAA'];
+const PASS_LABELS = ['тіні', 'pre-pass', 'G-buffer', 'SSAO', 'GI', 'освітлення', "об'єм. світло", 'SSR', 'TAA/апскейл', 'motion blur', 'bloom', 'тонмап+FXAA/різкість'];
 const MAX_PENDING_PROFILES = 3;
 
 /**
@@ -548,6 +548,11 @@ export class MetricsRecorder {
     const half = Math.floor(n / 2);
     const low1First = low1TimeRange(useGpu ? this.gpuBuf : this.wallEqBuf, 0, half, this.sortScratch);
     const low1Second = low1TimeRange(useGpu ? this.gpuBuf : this.wallEqBuf, half, n, this.sortScratch);
+    const ser = useGpu ? this.gpuBuf : this.wallEqBuf;
+    let sumFirst = 0;
+    for (let i = 0; i < half; i++) sumFirst += ser[i];
+    const avgFpsFirst = half > 0 ? (1000 * half) / sumFirst : NaN;
+    const avgFpsSecond = n - half > 0 ? (1000 * (n - half)) / (st.sumMs - sumFirst) : NaN;
 
     // Stalls: display-refresh gaps far above the typical one (outside the GPU timer)
     let stalls = 0;
@@ -598,6 +603,8 @@ export class MetricsRecorder {
       low1TimeFps: st.low1TimeFps,
       low1First,
       low1Second,
+      avgFpsFirst,
+      avgFpsSecond,
       stutterPct: st.stutterPct,
       stutterFrames: st.stutterFrames,
       beyondPct: st.beyondPct,
@@ -623,10 +630,14 @@ export class MetricsRecorder {
     const byId = Object.fromEntries(this.phaseResults.map((p) => [p.id, p]));
     const p1 = byId.p1_base;
     const p5 = byId.p5_repeat;
+    const pd = byId.p1_dlss;
     const steps = this.phaseResults.filter((p) => p.kind === 'step').sort((a, b) => a.hotGB - b.hotGB);
     const wall = this.vramWallInfo;
 
     const speedScore = ok(p1) ? p1.score : 0;
+    // Upscaling gain vs the SAME frames of native rendering (first half of the base window)
+    const dlssFps = ok(pd) ? pd.avgFps : null;
+    const dlssGainPct = dlssFps != null && ok(p1) && p1.avgFpsFirst > 0 ? (dlssFps / p1.avgFpsFirst - 1) * 100 : null;
     const modernSteps = MODERN_STEPS_GB.map((gb) => steps.find((s) => Math.abs(s.hotGB - gb) < 0.01));
     const modernScore = modernSteps.every(Boolean)
       ? modernSteps.reduce((acc, s) => acc + (ok(s) ? s.score : 0), 0) / modernSteps.length
@@ -726,6 +737,14 @@ export class MetricsRecorder {
             : 'Фризи лишаються навіть без підвантаження — відеопам\'яті не вистачає на сам кадр.')
       });
     }
+    if (dlssFps != null) {
+      diagnosis.push({
+        level: 'ok',
+        text: `Як з DLSS Quality (рендер 1280×720 → апскейл 1080p): ${dlssFps.toFixed(1)} FPS, 1% Low ${pd.low1TimeFps.toFixed(1)}` +
+          (dlssGainPct != null ? ` — на ${dlssGainPct.toFixed(0)}% швидше за нативний 1080p (${p1.avgFpsFirst.toFixed(1)} FPS на тих самих кадрах).` : '.') +
+          ' У WebGL немає тензорних ядер, тому апскейл рахується шейдером, як FSR 2; справжній DLSS на RTX дає приріст того самого порядку. Текстури займають стільки ж відеопам\'яті, буфери рендеру — на ~60 МБ менше.'
+      });
+    }
     if (stabilityPct != null) {
       diagnosis.push(stabilityPct < 93
         ? { level: 'warn', text: `Наприкінці тесту швидкість ${stabilityPct.toFixed(1)}% від початкової — нагрів або ліміт потужності. Перевірте частоти/температуру в nvidia-smi / FurMark.` }
@@ -781,6 +800,9 @@ export class MetricsRecorder {
       framesPerRaf,
       minBusyPct: r1(minBusyPct),
       speedScore: r1(speedScore) ?? 0,
+      dlssScore: ok(pd) ? r1(pd.score) : null,
+      dlssFps: r1(dlssFps),
+      dlssGainPct: r1(dlssGainPct),
       modernScore: r1(modernScore) ?? 0,
       kneeGB,
       kneeAll,
@@ -834,6 +856,9 @@ export function encodeCompareCode(report) {
     k: report.framesPerRaf,
     bu: report.minBusyPct,
     s: report.speedScore,
+    dl: report.dlssScore,
+    df: report.dlssFps,
+    dg: report.dlssGainPct,
     mo: report.modernScore,
     kn: report.kneeGB,
     ka: report.kneeAll ? 1 : 0,

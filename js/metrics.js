@@ -28,7 +28,7 @@ import {
   KNEE_STUTTER_PCT,
   MODERN_STEPS_GB,
   RECOVER_RATIO
-} from './config.js?v=3.1.0';
+} from './config.js?v=3.2.0';
 
 const QUERY_RING = 64; // >= MAX_FRAMES_PER_RAF x frames of GPU latency
 
@@ -641,7 +641,10 @@ export class MetricsRecorder {
         s.relScore = s.score / ref.score;
         s.relLow = s.low1TimeFps / ref.low1TimeFps;
         const smooth = ok(s) && s.relScore >= KNEE_SCORE_RATIO && s.relLow >= KNEE_LOW_RATIO && s.stutterPct < KNEE_STUTTER_PCT;
-        s.smooth = smooth;
+        // Beyond the knee VRAM is over-committed even if a step looks smoother: the driver then
+        // keeps part of the textures in system RAM (read over PCIe) and migrates less often.
+        s.afterKnee = Boolean(kneeFail);
+        s.smooth = smooth && !kneeFail;
         if (!kneeFail) {
           if (smooth) kneeGB = s.hotGB;
           else kneeFail = s;
@@ -649,7 +652,9 @@ export class MetricsRecorder {
       }
     }
     const kneeAll = Boolean(steps.length && !kneeFail && kneeGB != null && !wall);
-    const stabilityPct = ok(p1) && ok(p5) ? (p5.avgFps / p1.avgFps) * 100 : null;
+    // Stability from the MEDIAN frame time: heat / power limit slow every frame, while the
+    // first seconds after the ladder also contain textures paging back into VRAM (spikes).
+    const stabilityPct = ok(p1) && ok(p5) ? (p1.medianMs / p5.medianMs) * 100 : null;
     const scored = this.phaseResults.filter((p) => p.frames >= 5 && p.busyPct != null);
     const minBusyPct = scored.length ? Math.min(...scored.map((p) => p.busyPct)) : null;
 
@@ -724,7 +729,23 @@ export class MetricsRecorder {
     if (stabilityPct != null) {
       diagnosis.push(stabilityPct < 93
         ? { level: 'warn', text: `Наприкінці тесту швидкість ${stabilityPct.toFixed(1)}% від початкової — нагрів або ліміт потужності. Перевірте частоти/температуру в nvidia-smi / FurMark.` }
-        : { level: 'ok', text: `Стабільність: наприкінці тесту ${stabilityPct.toFixed(1)}% від початкової швидкості (ті самі кадри).` });
+        : { level: 'ok', text: `Стабільність: наприкінці тесту ${stabilityPct.toFixed(1)}% від початкової швидкості (медіанний кадр, ті самі кадри).` });
+      const lowRef = p1.low1TimeFps;
+      if (Number.isFinite(p5.low1First) && p5.low1First < RECOVER_RATIO * lowRef) {
+        diagnosis.push(p5.low1Second >= RECOVER_RATIO * lowRef
+          ? { level: 'ok', text: `Просідання на початку повтору тимчасові (1% Low ${p5.low1First.toFixed(1)} → ${p5.low1Second.toFixed(1)}): після драбини Windows повертає текстури бази з оперативної пам'яті у VRAM. Це не нагрів — у грі так буває після важкої сцени.` }
+          : { level: 'warn', text: `1% Low у повторі нижче бази весь час (${p5.low1First.toFixed(1)} / ${p5.low1Second.toFixed(1)} проти ${lowRef.toFixed(1)}) — нестабільні частоти (нагрів / ліміт потужності) або фонові процеси.` });
+      }
+    }
+    // Steps beyond the knee that look smoother than the first failed step
+    const looksBetter = steps.filter((s) => s.afterKnee && kneeFail && s.low1TimeFps > kneeFail.low1TimeFps * 1.2);
+    if (looksBetter.length) {
+      diagnosis.push({
+        level: 'ok',
+        text: `На кроках ${looksBetter.map((s) => s.hotGB.toFixed(1)).join(', ')} ГБ фризів менше, ніж на ${kneeFail.hotGB.toFixed(1)} ГБ, але медіанний кадр повільніший ` +
+          `(${looksBetter[0].medianMs.toFixed(1)} проти ${kneeFail.medianMs.toFixed(1)} мс). Коли перевищення велике, драйвер перестає ганяти текстури туди-сюди й тримає частину в оперативній пам'яті (читання через PCIe): ` +
+          'менше ривків, але постійно нижча швидкість. Відеопам\'яті від цього більше не стало.'
+      });
     }
     const lastStep = steps.length ? steps[steps.length - 1] : null;
     for (const p of [p1, kneeFail || lastStep]) {

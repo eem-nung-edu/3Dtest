@@ -4,7 +4,7 @@
  * missing WebGL2 capabilities, and measures display refresh rate.
  */
 
-import { UNIT_LAYERS, UNIT_TEX_SIZE } from './config.js?v=3.1.0';
+import { UNIT_LAYERS, UNIT_TEX_SIZE } from './config.js?v=3.2.0';
 
 function detectBrowser() {
   const ua = navigator.userAgent || '';

@@ -446,7 +446,7 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // 7. DEFERRED LIGHTING (full screen): sun + 3-cascade CSM 16-tap PCF with cascade blending,
-//    up to 64 point lights (34 m range), SSGI bounce, (GGX), procedural IBL with SSAO, emissive, foliage transmission, fog, sky.
+//    up to 64 point lights (40 m range), SSGI bounce, (GGX), procedural IBL with SSAO, emissive, foliage transmission, fog, sky.
 // ---------------------------------------------------------------------------
 export const LIGHTING_FRAG = /* glsl */ `
 precision highp float;
@@ -598,10 +598,10 @@ void main() {
     if (i >= uLightCount) break;
     vec3 toL = uPointPos[i] - P;
     float dist2 = dot(toL, toL);
-    if (dist2 < 1156.0) { // 34 m clustered-light range
+    if (dist2 < 1600.0) { // 40 m clustered-light range
       float dist = sqrt(dist2);
       float atten = 1.0 / (1.0 + 0.045 * dist + 0.018 * dist2);
-      float smoothCut = clamp(1.0 - dist / 34.0, 0.0, 1.0);
+      float smoothCut = clamp(1.0 - dist / 40.0, 0.0, 1.0);
       Lo += evalPBR(N, V, toL / dist, uPointColor[i] * (atten * smoothCut * smoothCut), albedo, rough, metal, F0);
     }
   }

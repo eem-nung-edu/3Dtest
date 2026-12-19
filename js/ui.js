@@ -4,8 +4,8 @@
  * sparkline draws at 10 Hz onto a tiny dedicated 2D canvas (3 batched paths).
  */
 
-import { decodeCompareCode } from './metrics.js?v=3.1.0';
-import { TIE_THRESHOLD_PCT, KNEE_TIE_GB, BENCH_VERSION, DEFAULT_PRESET } from './config.js?v=3.1.0';
+import { decodeCompareCode } from './metrics.js?v=3.2.0';
+import { TIE_THRESHOLD_PCT, KNEE_TIE_GB, BENCH_VERSION, DEFAULT_PRESET } from './config.js?v=3.2.0';
 
 const PRESET_NAMES = { game: 'Ігровий High', extreme: 'Extreme' };
 

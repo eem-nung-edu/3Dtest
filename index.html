@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
   <title>NovaBench 3D — Ігровий GPU &amp; VRAM Бенчмарк (Three.js r186)</title>
-  <link rel="stylesheet" href="./style.css?v=3.1.0" />
+  <link rel="stylesheet" href="./style.css?v=3.2.0" />
   <script type="importmap">
     {
       "imports": {
@@ -108,15 +108,15 @@
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="full" checked />
             <span>
-              <strong>Повний (~2:30)</strong>
-              <small>База + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + повтор (стабільність)</small>
+              <strong>Повний (~2:45)</strong>
+              <small>База + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + статичний рівень 4.5 ГБ + повтор</small>
             </span>
           </label>
           <label class="mode-opt">
             <input type="radio" name="run-mode" value="express" />
             <span>
-              <strong>Швидкий (~1:30)</strong>
-              <small>База + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + повтор</small>
+              <strong>Швидкий (~1:45)</strong>
+              <small>База + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + статичний 4.5 ГБ + повтор</small>
             </span>
           </label>
         </fieldset>
@@ -316,6 +316,6 @@
     <div id="compare-result"></div>
   </dialog>
 
-  <script type="module" src="./js/main.js?v=3.1.0"></script>
+  <script type="module" src="./js/main.js?v=3.2.0"></script>
 </body>
 </html>

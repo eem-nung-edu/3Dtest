@@ -14,7 +14,7 @@
  * Internal fixed resolution: 1920x1080 (independent of laptop screen DPI / size).
  */
 
-export const BENCH_VERSION = '3.1.0';
+export const BENCH_VERSION = '3.2.0';
 export const COMPARE_PREFIX = 'NB3:';
 
 export const RENDER_WIDTH = 1920;
@@ -26,16 +26,17 @@ export const HALF_HEIGHT = 540;
 // Shader loop limits: pomSteps <= 16, lights <= 64, volSteps <= 128, ssaoSamples <= 32,
 // ssrSteps <= 64, mbSamples <= 16, giRays <= 16, giSteps <= 12.
 // Calibration (v3.1): "game" targets 50-60 FPS on RTX 3050 Laptop 75 W at 1080p (YouTube
-// reviews of modern AAA games at High without DLSS); v3.0 ran 128 FPS (7.8 ms) — too light.
+// reviews of modern AAA games at High without DLSS); v3.0 ran 128 FPS (7.8 ms), v3.1 69 FPS
+// (14.4 ms) — v3.2 adds ~2-3 ms (SSAO 32, SSR 64, volumetrics 96, light range 40 m).
 export const LOAD_PRESETS = {
   game: {
     id: 'game',
     label: 'Ігровий 1080p High без DLSS (RTX 3050 75 Вт ≈ 50–60 FPS)',
     pomSteps: 16,
     lights: 64,
-    volSteps: 64,
-    ssaoSamples: 24,
-    ssrSteps: 48,
+    volSteps: 96,
+    ssaoSamples: 32,
+    ssrSteps: 64,
     mbSamples: 12,
     giRays: 12,
     giSteps: 8
@@ -45,7 +46,7 @@ export const LOAD_PRESETS = {
     label: 'Extreme 1080p (RTX 3060 / 4060+)',
     pomSteps: 16,
     lights: 64,
-    volSteps: 96,
+    volSteps: 128,
     ssaoSamples: 32,
     ssrSteps: 64,
     mbSamples: 16,
@@ -210,13 +211,13 @@ function buildPhases({ warmupSec, baseSec, baseSettle, repeatSettle, steps, step
 export const RUN_MODES = {
   full: {
     id: 'full',
-    label: 'Повний тест (~2:40)',
+    label: 'Повний тест (~2:45)',
     description: 'Прогрів + база + драбина VRAM 2.5 → 6.0 ГБ (крок 0.5) + статичний рівень 4.5 ГБ + повтор бази.',
     phases: buildPhases({
       warmupSec: 12,
       baseSec: 24,
       baseSettle: 2,
-      repeatSettle: 3,
+      repeatSettle: 8, // textures paged out during the ladder return to VRAM first
       steps: [2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0],
       stepSettle: 2,
       stepSec: 8,
@@ -225,13 +226,13 @@ export const RUN_MODES = {
   },
   express: {
     id: 'express',
-    label: 'Швидкий тест (~1:40)',
+    label: 'Швидкий тест (~1:45)',
     description: 'Прогрів + база + драбина 2.5 / 3.5 / 4.5 / 5.5 ГБ + статичний рівень 4.5 ГБ + повтор бази.',
     phases: buildPhases({
       warmupSec: 8,
       baseSec: 16,
       baseSettle: 2,
-      repeatSettle: 2.5,
+      repeatSettle: 6,
       steps: [2.5, 3.5, 4.5, 5.5],
       stepSettle: 2,
       stepSec: 7,

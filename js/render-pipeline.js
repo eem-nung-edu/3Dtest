@@ -22,7 +22,7 @@ import {
   CSM_SPLITS,
   LOAD_PRESETS,
   DEFAULT_PRESET
-} from './config.js?v=3.1.0';
+} from './config.js?v=3.2.0';
 import {
   FULLSCREEN_VERT,
   SSAO_FRAG,
@@ -38,7 +38,7 @@ import {
   TONEMAP_FRAG,
   FXAA_FRAG,
   COPY_FRAG
-} from './shaders.js?v=3.1.0';
+} from './shaders.js?v=3.2.0';
 
 const W = RENDER_WIDTH;
 const H = RENDER_HEIGHT;

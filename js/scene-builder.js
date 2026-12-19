@@ -24,7 +24,7 @@ import {
   PATH_LOOP_SEC,
   RENDER_WIDTH,
   RENDER_HEIGHT
-} from './config.js?v=3.1.0';
+} from './config.js?v=3.2.0';
 import {
   GBUFFER_VERT,
   GBUFFER_FRAG,
@@ -33,7 +33,7 @@ import {
   CSM_DEPTH_VERT,
   CSM_DEPTH_FRAG,
   PREPASS_VERT
-} from './shaders.js?v=3.1.0';
+} from './shaders.js?v=3.2.0';
 
 const FLOOR_COUNT = 529; // 23 x 23 courtyard grid
 const PILLAR_COUNT = 1031; // 5 colonnade rings
